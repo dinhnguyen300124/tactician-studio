@@ -1,7 +1,9 @@
 import React, { useMemo, useState } from 'react';
-import { ChevronDown, ChevronUp, Hammer, Pin, Radio, RefreshCw, Search, Sparkles, Trash2 } from 'lucide-react';
+import { ChevronDown, ChevronUp, FlipHorizontal2, Hammer, Pin, Radio, RefreshCw, Search, Sparkles, Trash2 } from 'lucide-react';
 import { ChampionAvatar, ItemMiniIcon } from '../components/ChampionAvatar';
 import { HexBoard } from '../components/HexBoard';
+import { buildStageTransition } from '../data/boardStages';
+import type { BoardStage } from '../data/boardStages';
 import { TIER_STYLES } from '../data/tftRules';
 import { t } from '../i18n/translations';
 import type { Language, LiveDataState, TeamComp, TftChampion, TftItem, TftTrait, Tier } from '../types/tft';
@@ -50,6 +52,8 @@ export const CompsPage: React.FC<CompsPageProps> = ({
   const [tierFilter, setTierFilter] = useState<'ALL' | Tier | 'CUSTOM'>('ALL');
   const [sortBy, setSortBy] = useState<'avg' | 'top4' | 'win' | 'pick'>('avg');
   const [expandedId, setExpandedId] = useState<string | null>(comps[0]?.id ?? null);
+  const [detailStage, setDetailStage] = useState<BoardStage>('late');
+  const [detailMirrored, setDetailMirrored] = useState<boolean>(false);
 
   const champMap = useMemo(() => new Map(champions.map((c) => [c.id, c])), [champions]);
   const itemMap = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);
@@ -373,18 +377,55 @@ export const CompsPage: React.FC<CompsPageProps> = ({
               </div>
 
               {/* Expanded Detail Panel */}
-              {isExpanded && (
+              {isExpanded && (() => {
+                const stBoard = buildStageTransition(comp, champions, detailStage, lang);
+                return (
                 <div className="border-t border-borderSubtle bg-canvas/60 p-4 grid grid-cols-1 lg:grid-cols-12 gap-5">
-                  <div className="lg:col-span-7 flex flex-col items-center justify-center bg-panel/70 border border-borderSubtle rounded-xl p-3 overflow-x-auto">
-                    <div className="w-full flex items-center justify-between mb-2 px-1">
-                      <span className="text-xs font-semibold text-slate-300 uppercase tracking-wider">
-                        {lang === 'vi' ? 'Vị trí xếp bài chuẩn (4×7)' : 'Recommended Positioning (4×7)'}
-                      </span>
-                      <span className="text-[11px] text-slate-400">
-                        {comp.units.length} {lang === 'vi' ? 'tướng' : 'units'}
-                      </span>
+                  <div className="lg:col-span-7 flex flex-col items-center justify-center bg-panel/70 border border-borderSubtle rounded-xl p-3 overflow-x-auto space-y-2">
+                    <div className="w-full flex flex-wrap items-center justify-between gap-2 px-1">
+                      <div className="flex items-center gap-1.5">
+                        {(
+                          [
+                            ['early', lang === 'vi' ? 'Đầu trận (Lv 4-5)' : 'Early (Lv 4-5)'],
+                            ['mid', lang === 'vi' ? 'Giữa trận (Lv 6-7)' : 'Mid (Lv 6-7)'],
+                            ['late', lang === 'vi' ? 'Cuối trận (Full)' : 'Final Board']
+                          ] as const
+                        ).map(([st, label]) => (
+                          <button
+                            key={st}
+                            onClick={() => setDetailStage(st)}
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all border ${
+                              detailStage === st
+                                ? 'bg-amber-500/20 border-amber-400/60 text-amber-200'
+                                : 'bg-canvas border-borderSubtle text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <button
+                        onClick={() => setDetailMirrored((m) => !m)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1.5 border transition-all ${
+                          detailMirrored
+                            ? 'bg-sky-500/20 border-sky-400 text-sky-300'
+                            : 'bg-canvas border-borderSubtle text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        <FlipHorizontal2 className="w-3.5 h-3.5" />
+                        {lang === 'vi' ? 'Đảo gương Trái ↔ Phải' : 'Flip Left ↔ Right'}
+                      </button>
                     </div>
-                    <HexBoard units={comp.units} champions={champions} items={items} />
+                    <HexBoard
+                      units={stBoard.units}
+                      champions={champions}
+                      items={items}
+                      mirrored={detailMirrored}
+                    />
+                    <div className="w-full text-xs text-slate-300 bg-canvas/80 border border-borderSubtle rounded-lg px-3 py-2">
+                      {stBoard.tip}
+                    </div>
                   </div>
 
                   <div className="lg:col-span-5 space-y-4">
@@ -454,7 +495,8 @@ export const CompsPage: React.FC<CompsPageProps> = ({
                     </div>
                   </div>
                 </div>
-              )}
+                );
+              })()}
             </div>
           );
         })}

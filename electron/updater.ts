@@ -132,16 +132,19 @@ export class AppAutoUpdater {
 
   public configure(settings: AppSettings): void {
     autoUpdater.autoDownload = settings.autoDownloadUpdates;
+    autoUpdater.requestHeaders = {
+      'Cache-Control': 'no-cache, no-store, must-revalidate',
+      Pragma: 'no-cache'
+    };
     const repoStr = (settings.updateRepo || '').trim();
     this.setState({ repo: repoStr, currentVersion: app.getVersion(), isPackaged: app.isPackaged });
 
     const parsed = parseGitHubRepo(repoStr);
     if (parsed) {
+      // Use GitHub's direct /releases/latest/download/ feed to avoid releases.atom CDN caching lag!
       autoUpdater.setFeedURL({
-        provider: 'github',
-        owner: parsed.owner,
-        repo: parsed.repo,
-        releaseType: 'release'
+        provider: 'generic',
+        url: `https://github.com/${parsed.owner}/${parsed.repo}/releases/latest/download/`
       });
     }
   }
@@ -164,12 +167,15 @@ export class AppAutoUpdater {
       return this.getState();
     }
 
+    autoUpdater.requestHeaders = {
+      'Cache-Control': 'no-cache, no-store, must-revalidate',
+      Pragma: 'no-cache'
+    };
+
     if (parsed) {
       autoUpdater.setFeedURL({
-        provider: 'github',
-        owner: parsed.owner,
-        repo: parsed.repo,
-        releaseType: 'release'
+        provider: 'generic',
+        url: `https://github.com/${parsed.owner}/${parsed.repo}/releases/latest/download/`
       });
     }
 

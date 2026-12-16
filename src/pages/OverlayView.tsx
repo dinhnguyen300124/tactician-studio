@@ -2,6 +2,9 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Dices,
+  Eye,
+  EyeOff,
+  FlipHorizontal2,
   Lock,
   Minus,
   Pin,
@@ -11,10 +14,13 @@ import {
   Sparkles,
   Star,
   Unlock,
-  X
+  X,
+  Zap
 } from 'lucide-react';
 import { ChampionAvatar, ItemMiniIcon } from '../components/ChampionAvatar';
 import { HexBoard } from '../components/HexBoard';
+import { buildStageTransition } from '../data/boardStages';
+import type { BoardStage } from '../data/boardStages';
 import {
   evaluateAdvisorOption,
   markBestPick,
@@ -89,16 +95,24 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
 }) => {
   const lang = settings.language;
   const [tab, setTab] = useState<'comp' | 'advisor' | 'pool' | 'odds'>('comp');
+  const [boardStage, setBoardStage] = useState<BoardStage>('late');
+  const [mirrored, setMirrored] = useState<boolean>(false);
   const [addChampId, setAddChampId] = useState<string>('');
   const prevAlertKeysRef = useRef<Set<string>>(new Set());
 
-  // Advisor & Screen OCR state
+  // Advisor & Screen OCR state (manual + real-time Auto-Watch)
   const [scanMode, setScanMode] = useState<'auto' | 'augment' | 'item' | 'shop'>('auto');
   const [scanning, setScanning] = useState(false);
   const [scanNotice, setScanNotice] = useState<string>('');
   const [advisorOptions, setAdvisorOptions] = useState<AdvisorOption[]>([]);
+  const [autoDetectedOptions, setAutoDetectedOptions] = useState<AdvisorOption[]>([]);
+  const [autoDismissedKey, setAutoDismissedKey] = useState<string>('');
+  const [lastAutoMs, setLastAutoMs] = useState<number>(0);
   const [shopHits, setShopHits] = useState<ShopMatchHit[]>([]);
   const [manualQuery, setManualQuery] = useState('');
+  const autoMissCountRef = useRef<number>(0);
+  const shopMissCountRef = useRef<number>(0);
+  const lastAutoKeyRef = useRef<string>('');
 
   const champMap = useMemo(() => new Map(champions.map((c) => [c.id, c])), [champions]);
   const itemMap = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);
@@ -114,21 +128,26 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     return set;
   }, [trackedUnits, pinnedComp]);
 
-  // Apply OCR scan result from global hotkey Alt+S or button click
+  // Apply OCR scan result from Auto-Watch background monitor OR manual Alt+S scan
   const applyScanResult = (res: ScreenScanResult, forcedMode?: 'auto' | 'augment' | 'item' | 'shop') => {
-    const useMode = forcedMode || scanMode;
+    const isAuto = res.source === 'auto';
+    const useMode = isAuto ? 'auto' : forcedMode || scanMode;
+
     if (!res.ok) {
-      setScanNotice(
-        lang === 'vi'
-          ? `Không quét được màn hình (${res.error || 'lỗi OCR'}). Bạn vẫn có thể gõ tên bên dưới để so sánh ngay.`
-          : `Scan failed (${res.error || 'OCR error'}). You can type names below to compare instantly.`
-      );
+      if (!isAuto) {
+        setScanNotice(
+          lang === 'vi'
+            ? `Không quét được màn hình (${res.error || 'lỗi OCR'}). Bạn vẫn có thể gõ tên bên dưới để so sánh ngay.`
+            : `Scan failed (${res.error || 'OCR error'}). You can type names below to compare instantly.`
+        );
+      }
       return;
     }
 
     const matched = matchOcrLinesToGameElements({
       lines: res.lines,
       mode: useMode,
+      isAutoWatch: isAuto,
       augments,
       items,
       champions,
@@ -139,6 +158,47 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
       lang
     });
 
+    if (isAuto) {
+      setLastAutoMs(res.durationMs);
+
+      if (matched.shopHits.length > 0) {
+        shopMissCountRef.current = 0;
+        setShopHits(matched.shopHits);
+      } else {
+        shopMissCountRef.current += 1;
+        if (shopMissCountRef.current >= 2) {
+          setShopHits([]);
+        }
+      }
+
+      if (matched.options.length > 0) {
+        autoMissCountRef.current = 0;
+        const sigKey = matched.options.map((o) => o.id).join('|');
+        setAutoDetectedOptions(matched.options);
+        if (sigKey !== lastAutoKeyRef.current) {
+          lastAutoKeyRef.current = sigKey;
+          setAdvisorOptions(matched.options);
+          setScanNotice(
+            lang === 'vi'
+              ? `⚡ Tự động phát hiện (${res.durationMs}ms): ${matched.options.length} ${
+                  matched.detectedKind === 'item' ? 'Trang bị / Tạo Tác' : 'Lõi Nâng Cấp'
+                }.`
+              : `⚡ Auto-detected (${res.durationMs}ms): ${matched.options.length} ${
+                  matched.detectedKind === 'item' ? 'Items' : 'Augments'
+                }.`
+          );
+        }
+      } else {
+        autoMissCountRef.current += 1;
+        if (autoMissCountRef.current >= 2) {
+          setAutoDetectedOptions([]);
+          lastAutoKeyRef.current = '';
+        }
+      }
+      return;
+    }
+
+    // Manual scan path (Alt+S or button click)
     setShopHits(matched.shopHits);
     if (matched.options.length > 0) {
       setAdvisorOptions(matched.options);
@@ -172,17 +232,19 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
 
   useEffect(() => {
     return bridge.onScreenScanResult((res) => {
-      setTab('advisor');
+      if (res.source !== 'auto') {
+        setTab('advisor');
+      }
       applyScanRef.current(res);
     });
   }, []);
 
-  // Re-score manual/scanned options automatically whenever user changes pinned comp!
+  // Re-score manual/auto options automatically whenever user changes pinned comp!
   useEffect(() => {
-    setAdvisorOptions((prev) => {
+    const rescoreList = (prev: AdvisorOption[]): AdvisorOption[] => {
       if (prev.length === 0) return prev;
-      const rescored = prev.map((opt) =>
-        evaluateAdvisorOption({
+      const rescored = prev.map((opt) => ({
+        ...evaluateAdvisorOption({
           kind: opt.kind,
           item: opt.kind === 'item' ? itemMap.get(opt.id) : undefined,
           augment: opt.kind === 'augment' ? augments.find((a) => a.id === opt.id) : undefined,
@@ -191,11 +253,14 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
           champions,
           traits,
           lang
-        })
-      );
+        }),
+        slotPosition: opt.slotPosition
+      }));
       markBestPick(rescored);
       return rescored;
-    });
+    };
+    setAdvisorOptions(rescoreList);
+    setAutoDetectedOptions(rescoreList);
   }, [pinnedComp, comps, champions, traits, augments, itemMap, lang]);
 
   const handleManualScanClick = async () => {
@@ -273,6 +338,11 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
       return next;
     });
   };
+
+  const stageView = useMemo(() => {
+    if (!pinnedComp) return null;
+    return buildStageTransition(pinnedComp, champions, boardStage, lang);
+  }, [pinnedComp, champions, boardStage, lang]);
 
   // Pool tracker list
   const trackedList = useMemo(() => {
@@ -359,6 +429,24 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
 
   const bgAlpha = Math.max(0.35, Math.min(1, settings.overlayOpacity));
 
+  const autoPopupKey = useMemo(() => autoDetectedOptions.map((o) => o.id).join('|'), [autoDetectedOptions]);
+  const showAutoPopup =
+    settings.autoWatchScreen &&
+    autoDetectedOptions.length > 0 &&
+    tab !== 'advisor' &&
+    autoPopupKey !== autoDismissedKey;
+
+  const priorityShopHits = useMemo(
+    () => shopHits.filter((h) => h.inPinnedComp || h.marked3Star),
+    [shopHits]
+  );
+
+  const slotLabel = (slot?: 'left' | 'center' | 'right') => {
+    if (!slot) return '';
+    if (lang === 'vi') return slot === 'left' ? 'Trái' : slot === 'right' ? 'Phải' : 'Giữa';
+    return slot === 'left' ? 'Left' : slot === 'right' ? 'Right' : 'Mid';
+  };
+
   const overlayTabs: Array<{ id: 'comp' | 'advisor' | 'pool' | 'odds'; label: string; hidden?: boolean }> = [
     { id: 'comp', label: t(lang, 'overlayCompTab') },
     { id: 'advisor', label: lang === 'vi' ? 'Chọn Lõi/Đồ' : 'Advisor' },
@@ -389,11 +477,31 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
 
         <div className="app-no-drag flex items-center gap-1 shrink-0">
           <button
+            onClick={() => bridge.updateSettings({ autoWatchScreen: !settings.autoWatchScreen })}
+            title={
+              lang === 'vi'
+                ? 'Tự động phát hiện Lõi / Cổ Vật / Shop theo thời gian thực (không cần bấm Alt+S)'
+                : 'Real-time Auto-Watch for Augments / Items / Shop'
+            }
+            className={`px-1.5 py-1 rounded text-[10px] font-bold flex items-center gap-1 border transition-all ${
+              settings.autoWatchScreen
+                ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-300'
+                : 'bg-slate-800/80 border-slate-700 text-slate-400 hover:text-white'
+            }`}
+          >
+            {settings.autoWatchScreen ? (
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+            ) : (
+              <EyeOff className="w-3 h-3" />
+            )}
+            AUTO
+          </button>
+          <button
             onClick={() => {
               setTab('advisor');
               void handleManualScanClick();
             }}
-            title={`${lang === 'vi' ? 'Quét Lõi / Tạo Tác / Shop' : 'Scan Screen'} (${settings.hotkeyScanScreen})`}
+            title={`${lang === 'vi' ? 'Quét ngay bằng tay' : 'Manual Scan'} (${settings.hotkeyScanScreen})`}
             className="px-1.5 py-1 rounded text-[10px] font-bold flex items-center gap-1 bg-rose-500/25 hover:bg-rose-500 text-rose-200 hover:text-white border border-rose-500/40 transition-all"
           >
             <ScanSearch className="w-3 h-3" />
@@ -474,14 +582,154 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
           ))}
       </div>
 
+      {/* MetaTFT-Style Live Auto-Detected Augment / Anvil Popup (pops up automatically on ANY tab!) */}
+      {showAutoPopup && (
+        <div className="px-2.5 py-2 bg-gradient-to-b from-emerald-950/90 to-slate-950/95 border-b border-emerald-400/60 space-y-1.5 shadow-lg">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[10px] font-extrabold text-emerald-300 flex items-center gap-1 uppercase tracking-wide">
+              <Zap className="w-3 h-3 text-amber-300 fill-amber-300" />
+              {lang === 'vi' ? 'Tự động phát hiện Lõi / Đồ' : 'Auto-Detected Augments / Items'}
+              {lastAutoMs > 0 && <span className="text-slate-400 font-normal">({lastAutoMs}ms)</span>}
+            </span>
+            <div className="flex items-center gap-1">
+              <button
+                onClick={() => setTab('advisor')}
+                className="px-1.5 py-0.5 rounded bg-emerald-500/25 hover:bg-emerald-500/40 text-emerald-200 text-[9px] font-bold"
+              >
+                {lang === 'vi' ? 'Chi tiết' : 'Details'}
+              </button>
+              <button
+                onClick={() => setAutoDismissedKey(autoPopupKey)}
+                className="p-0.5 rounded text-slate-400 hover:text-white"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-1">
+            {autoDetectedOptions.map((opt) => (
+              <div
+                key={`auto-${opt.kind}-${opt.id}`}
+                className={`px-2 py-1.5 rounded-lg border flex items-center justify-between gap-2 ${
+                  opt.isRecommendedPick
+                    ? 'bg-emerald-500/15 border-emerald-400/80'
+                    : 'bg-black/45 border-slate-800'
+                }`}
+              >
+                <div className="flex items-center gap-1.5 min-w-0">
+                  {opt.slotPosition && (
+                    <span className="px-1 py-0.5 rounded bg-slate-800 text-[8px] font-bold text-slate-300 shrink-0">
+                      {slotLabel(opt.slotPosition)}
+                    </span>
+                  )}
+                  {settings.artifactRadiantRankings && (
+                    <span
+                      className={`w-5 h-5 rounded flex items-center justify-center font-black text-[10px] shrink-0 ${TIER_STYLES[opt.tier]}`}
+                    >
+                      {opt.tier}
+                    </span>
+                  )}
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1">
+                      <span className="text-[11px] font-extrabold text-white truncate">
+                        {lang === 'vi' ? opt.nameVi : opt.name}
+                      </span>
+                      {opt.isRecommendedPick && (
+                        <span className="px-1 py-0.2 rounded bg-emerald-400 text-slate-950 text-[8px] font-black shrink-0">
+                          ★ CHỌN
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[9px] text-slate-300 truncate">
+                      {lang === 'vi' ? 'Hợp bài:' : 'Fit:'}{' '}
+                      <strong className="text-sky-300">{opt.pinnedSynergyScore}%</strong>
+                      {opt.bestComps[0] && (
+                        <span className="text-slate-400">
+                          {' '}
+                          • {lang === 'vi' ? opt.bestComps[0].comp.nameVi : opt.bestComps[0].comp.name}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {opt.bestComps[0] && (
+                  <button
+                    onClick={() => onPinComp(opt.bestComps[0].comp)}
+                    title={lang === 'vi' ? 'Ghim đội hình hợp nhất' : 'Pin best comp'}
+                    className="px-1.5 py-1 rounded bg-slate-900 hover:bg-rose-500/30 border border-slate-700 text-[9px] font-bold text-amber-300 shrink-0 flex items-center gap-0.5"
+                  >
+                    <Pin className="w-2.5 h-2.5" />
+                    {opt.bestComps[0].score}%
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Overlay Content */}
       <div className="flex-1 overflow-y-auto p-3 space-y-3">
         {tab === 'comp' && (
           <>
-            {pinnedComp ? (
+            {pinnedComp && stageView ? (
               <>
-                <div className="flex justify-center bg-black/30 rounded-xl p-2 border border-slate-800">
-                  <HexBoard units={pinnedComp.units} champions={champions} items={items} compact />
+                {/* Stage Switcher (Early -> Mid -> Late) + Flip Mirror Button */}
+                <div className="flex items-center justify-between gap-1.5">
+                  <div className="flex items-center gap-1 flex-1">
+                    {(
+                      [
+                        ['early', lang === 'vi' ? 'Đầu (4-5)' : 'Early'],
+                        ['mid', lang === 'vi' ? 'Giữa (6-7)' : 'Mid'],
+                        ['late', lang === 'vi' ? 'Cuối trận' : 'Final']
+                      ] as const
+                    ).map(([st, label]) => (
+                      <button
+                        key={st}
+                        onClick={() => setBoardStage(st)}
+                        className={`flex-1 py-1 rounded-lg text-[10px] font-bold transition-all border ${
+                          boardStage === st
+                            ? 'bg-amber-500/20 border-amber-400/60 text-amber-200'
+                            : 'bg-black/35 border-slate-800 text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <button
+                    onClick={() => setMirrored((m) => !m)}
+                    title={lang === 'vi' ? 'Đảo gương bàn cờ Trái ↔ Phải' : 'Flip board Left ↔ Right'}
+                    className={`px-2 py-1 rounded-lg text-[10px] font-bold flex items-center gap-1 border shrink-0 transition-all ${
+                      mirrored
+                        ? 'bg-sky-500/25 border-sky-400 text-sky-200'
+                        : 'bg-black/35 border-slate-700 text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <FlipHorizontal2 className="w-3 h-3" />
+                    {lang === 'vi' ? 'Đảo gương' : 'Flip'}
+                  </button>
+                </div>
+
+                <div className="flex flex-col items-center bg-black/30 rounded-xl p-2 border border-slate-800 space-y-1.5">
+                  <HexBoard
+                    units={stageView.units}
+                    champions={champions}
+                    items={items}
+                    compact
+                    mirrored={mirrored}
+                  />
+                  <div className="w-full text-[10px] text-slate-300 bg-black/40 rounded-lg px-2 py-1 border border-slate-800/80 flex items-center justify-between gap-2">
+                    <span className="leading-snug">{stageView.tip}</span>
+                    {mirrored && (
+                      <span className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 text-[9px] font-bold shrink-0">
+                        ⇄ FLIP
+                      </span>
+                    )}
+                  </div>
                 </div>
 
                 {/* Shop Card Hint */}
@@ -555,6 +803,40 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
           <div className="space-y-2.5">
             {/* Scan Controls */}
             <div className="bg-black/45 border border-rose-500/35 rounded-xl p-2.5 space-y-2">
+              {/* Auto-Watch Live Status Banner */}
+              <div
+                className={`px-2.5 py-1.5 rounded-lg border flex items-center justify-between gap-2 text-[10px] ${
+                  settings.autoWatchScreen
+                    ? 'bg-emerald-950/40 border-emerald-500/45 text-emerald-200'
+                    : 'bg-slate-900/80 border-slate-800 text-slate-400'
+                }`}
+              >
+                <span className="flex items-center gap-1.5 font-semibold leading-snug">
+                  {settings.autoWatchScreen ? (
+                    <Eye className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  ) : (
+                    <EyeOff className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                  )}
+                  {settings.autoWatchScreen
+                    ? lang === 'vi'
+                      ? `Tự động theo dõi đang BẬT${lastAutoMs ? ` (${lastAutoMs}ms)` : ''} — tự hiện khi Lõi/Đồ xuất hiện!`
+                      : `Auto-Watch ON${lastAutoMs ? ` (${lastAutoMs}ms)` : ''} — pops up automatically!`
+                    : lang === 'vi'
+                    ? 'Tự động theo dõi đang TẮT (chỉ quét khi bấm Alt+S)'
+                    : 'Auto-Watch OFF (manual Alt+S only)'}
+                </span>
+                <button
+                  onClick={() => bridge.updateSettings({ autoWatchScreen: !settings.autoWatchScreen })}
+                  className={`px-2 py-0.5 rounded font-bold shrink-0 ${
+                    settings.autoWatchScreen
+                      ? 'bg-emerald-500 text-slate-950'
+                      : 'bg-slate-700 text-slate-200 hover:bg-slate-600'
+                  }`}
+                >
+                  {settings.autoWatchScreen ? 'ON' : 'OFF'}
+                </button>
+              </div>
+
               <div className="flex items-center justify-between gap-1.5">
                 <button
                   onClick={handleManualScanClick}
@@ -703,6 +985,11 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                         )}
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5 flex-wrap">
+                            {opt.slotPosition && (
+                              <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 text-[9px] font-bold">
+                                {slotLabel(opt.slotPosition)}
+                              </span>
+                            )}
                             <span className="text-xs font-extrabold text-white truncate">
                               {lang === 'vi' ? opt.nameVi : opt.name}
                             </span>
@@ -1019,10 +1306,28 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
         )}
       </div>
 
+      {/* Live Auto Shop Hint Strip when Auto-Watch spots Pinned/3-Star Units on ANY tab */}
+      {settings.shopCardHint && priorityShopHits.length > 0 && tab !== 'advisor' && (
+        <div className="px-2.5 py-1.5 bg-emerald-950/75 border-t border-emerald-500/50 flex items-center gap-1.5 overflow-x-auto">
+          <span className="text-[9px] font-black text-emerald-300 uppercase shrink-0">
+            {lang === 'vi' ? 'MUA SHOP:' : 'SHOP:'}
+          </span>
+          {priorityShopHits.map((hit, idx) => (
+            <span
+              key={`live-shop-${hit.champion.id}-${idx}`}
+              className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/60 text-[10px] font-extrabold text-amber-200 shrink-0"
+            >
+              {hit.marked3Star ? '★ 3★ ' : '✓ '}
+              {hit.champion.name}
+            </span>
+          ))}
+        </div>
+      )}
+
       {/* Footer Hotkey Hint */}
       <div className="px-3 py-1.5 bg-black/50 border-t border-slate-800 flex items-center justify-between text-[10px] text-slate-500">
         <span>Overlay: {settings.hotkeyToggleOverlay}</span>
-        <span>OCR: {settings.hotkeyScanScreen}</span>
+        <span>{settings.autoWatchScreen ? 'Auto-Watch: ON' : `OCR: ${settings.hotkeyScanScreen}`}</span>
         <span>Lock: {settings.hotkeyToggleLock}</span>
       </div>
     </div>

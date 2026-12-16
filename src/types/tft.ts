@@ -140,6 +140,7 @@ export interface AppSettings {
   overlayClickThrough: boolean;
   // Game features
   autoAcceptQueue: boolean;
+  autoWatchScreen: boolean;
   shopCardHint: boolean;
   matchHistoryEnabled: boolean;
   artifactRadiantRankings: boolean;
@@ -176,6 +177,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   overlayOpacity: 0.92,
   overlayClickThrough: false,
   autoAcceptQueue: false,
+  autoWatchScreen: true,
   shopCardHint: true,
   matchHistoryEnabled: true,
   artifactRadiantRankings: true,

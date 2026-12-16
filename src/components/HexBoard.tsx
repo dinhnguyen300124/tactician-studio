@@ -8,6 +8,7 @@ interface HexBoardProps {
   champions: TftChampion[];
   items: TftItem[];
   compact?: boolean;
+  mirrored?: boolean;
   interactive?: boolean;
   selectedHex?: { row: number; col: number } | null;
   onHexClick?: (row: number, col: number, existing?: BoardUnit) => void;
@@ -19,6 +20,7 @@ export const HexBoard: React.FC<HexBoardProps> = ({
   champions,
   items,
   compact = false,
+  mirrored = false,
   interactive = false,
   selectedHex,
   onHexClick,
@@ -26,7 +28,10 @@ export const HexBoard: React.FC<HexBoardProps> = ({
 }) => {
   const champMap = new Map(champions.map((c) => [c.id, c]));
   const itemMap = new Map(items.map((i) => [i.id, i]));
-  const unitAt = (row: number, col: number) => units.find((u) => u.row === row && u.col === col);
+  const displayUnits = mirrored
+    ? units.map((u) => ({ ...u, col: Math.max(0, Math.min(6, 6 - u.col)) }))
+    : units;
+  const unitAt = (row: number, col: number) => displayUnits.find((u) => u.row === row && u.col === col);
 
   const hexW = compact ? 'w-10 h-11' : 'w-16 h-[72px]';
   const offsetClass = compact ? 'ml-5' : 'ml-8';

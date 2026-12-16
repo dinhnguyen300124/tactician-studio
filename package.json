@@ -1,6 +1,6 @@
 {
   "name": "tft-tactician-studio",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "author": "Tactician Studio",
   "description": "Free, open-source TFT Companion & Overlay Desktop App (Vietnamese & English)",
   "main": "dist-electron/electron/main.js",

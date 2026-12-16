@@ -18,6 +18,7 @@ export interface ScreenScanResult {
   ok: boolean;
   lines: OcrLineBox[];
   durationMs: number;
+  source?: 'manual' | 'auto';
   error?: string;
 }
 

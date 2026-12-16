@@ -37,6 +37,7 @@ export interface AdvisorOption {
   }>;
   overallScore: number; // combined power + pinned synergy score used to pick #1 BEST
   isRecommendedPick?: boolean;
+  slotPosition?: 'left' | 'center' | 'right';
 }
 
 export interface ShopMatchHit {
@@ -61,8 +62,17 @@ function tokenSimilarity(a: string, b: string): number {
   if (!a || !b) return 0;
   if (a === b) return 1;
   if (a.includes(b) || b.includes(a)) {
-    const ratio = Math.min(a.length, b.length) / Math.max(a.length, b.length);
-    return Math.max(0.76, ratio);
+    const shorter = Math.min(a.length, b.length);
+    const longer = Math.max(a.length, b.length);
+    const ratio = shorter / longer;
+    // Prevent short trait words from falsely matching longer augment/item names
+    if (shorter >= 6 && ratio >= 0.62) {
+      return Math.max(0.82, ratio);
+    }
+    if (shorter >= 4 && ratio >= 0.72) {
+      return ratio;
+    }
+    return ratio * 0.7;
   }
   const ta = a.split(' ').filter((w) => w.length >= 2);
   const tb = b.split(' ').filter((w) => w.length >= 2);
@@ -298,9 +308,16 @@ export function evaluateAdvisorOption(params: {
   };
 }
 
+function xRatioToSlot(xRatio: number): 'left' | 'center' | 'right' {
+  if (xRatio < 0.39) return 'left';
+  if (xRatio > 0.61) return 'right';
+  return 'center';
+}
+
 export function matchOcrLinesToGameElements(params: {
   lines: OcrLineBox[];
   mode: 'auto' | 'augment' | 'item' | 'shop';
+  isAutoWatch?: boolean;
   augments: TftAugment[];
   items: TftItem[];
   champions: TftChampion[];
@@ -314,19 +331,37 @@ export function matchOcrLinesToGameElements(params: {
   options: AdvisorOption[];
   shopHits: ShopMatchHit[];
 } {
-  const { lines, mode, augments, items, champions, pinnedComp, marked3StarIds, comps, traits, lang } = params;
+  const { lines, mode, isAutoWatch, augments, items, champions, pinnedComp, marked3StarIds, comps, traits, lang } = params;
 
-  const centerLines = lines.filter((l) => l.yRatio >= 0.14 && l.yRatio <= 0.80 && l.text.trim().length >= 3);
-  const bottomLines = lines.filter((l) => l.yRatio >= 0.76 && l.text.trim().length >= 2);
+  // Center modal region excludes left trait bar (x < 0.13) and right player list (x > 0.87)
+  const centerLines = lines.filter(
+    (l) =>
+      l.yRatio >= 0.14 &&
+      l.yRatio <= 0.78 &&
+      l.xRatio >= 0.12 &&
+      l.xRatio <= 0.88 &&
+      l.text.trim().length >= 3
+  );
+  const bottomLines = lines.filter(
+    (l) => l.yRatio >= 0.78 && l.xRatio >= 0.15 && l.xRatio <= 0.86 && l.text.trim().length >= 2
+  );
+
+  // Detect TFT Augment / Armory selection UI headers or reroll prompts
+  const hasSelectionCue = centerLines.some((l) =>
+    /chon mot|choose one|nang cap|doi lai|reroll|lo ren|tao tac|anvil|armory|kho vu khi|chon trang bi|chon loi/.test(
+      normalizeVi(l.text)
+    )
+  );
 
   // 1. Match Shop Cards at bottom of screen
   const pinnedUnitIds = new Set((pinnedComp?.units || []).map((u) => u.championId));
   const shopHits: ShopMatchHit[] = [];
   const seenShop = new Set<string>();
+  const shopThreshold = isAutoWatch ? 0.84 : 0.78;
 
   for (const line of bottomLines) {
     const norm = normalizeVi(line.text);
-    if (!norm) continue;
+    if (!norm || norm.length < 2) continue;
     let bestChamp: TftChampion | null = null;
     let bestSim = 0;
     for (const ch of champions) {
@@ -335,10 +370,10 @@ export function matchOcrLinesToGameElements(params: {
       const sim =
         norm === cNorm
           ? 1
-          : norm.includes(cNorm) && cNorm.length >= 3
+          : norm.includes(cNorm) && cNorm.length >= 4 && cNorm.length / norm.length >= 0.55
           ? 0.92
           : tokenSimilarity(norm, cNorm);
-      if (sim > bestSim && sim >= 0.78) {
+      if (sim > bestSim && sim >= shopThreshold) {
         bestSim = sim;
         bestChamp = ch;
       }
@@ -362,6 +397,7 @@ export function matchOcrLinesToGameElements(params: {
   // 2. Match Augments in center region
   const augHits: Array<{ aug: TftAugment; score: number; xRatio: number }> = [];
   const seenAug = new Set<string>();
+  const augThreshold = isAutoWatch ? 0.78 : 0.72;
   if (mode === 'auto' || mode === 'augment') {
     for (const line of centerLines) {
       const norm = normalizeVi(line.text);
@@ -372,7 +408,7 @@ export function matchOcrLinesToGameElements(params: {
         const s1 = tokenSimilarity(norm, normalizeVi(a.nameVi));
         const s2 = tokenSimilarity(norm, normalizeVi(a.name));
         const sim = Math.max(s1, s2);
-        if (sim > bestSim && sim >= 0.72) {
+        if (sim > bestSim && sim >= augThreshold) {
           bestSim = sim;
           best = a;
         }
@@ -388,6 +424,7 @@ export function matchOcrLinesToGameElements(params: {
   const itemHits: Array<{ item: TftItem; score: number; xRatio: number }> = [];
   const seenItem = new Set<string>();
   const selectableItems = items.filter((i) => i.category !== 'component');
+  const itemThreshold = isAutoWatch ? 0.80 : 0.72;
   if (mode === 'auto' || mode === 'item') {
     for (const line of centerLines) {
       const norm = normalizeVi(line.text);
@@ -398,7 +435,7 @@ export function matchOcrLinesToGameElements(params: {
         const s1 = tokenSimilarity(norm, normalizeVi(it.nameVi));
         const s2 = tokenSimilarity(norm, normalizeVi(it.name));
         const sim = Math.max(s1, s2);
-        if (sim > bestSim && sim >= 0.72) {
+        if (sim > bestSim && sim >= itemThreshold) {
           bestSim = sim;
           best = it;
         }
@@ -410,17 +447,31 @@ export function matchOcrLinesToGameElements(params: {
     }
   }
 
+  // In background Auto-Watch mode, require >=2 horizontally spread hits (or >=1 hit + selection modal cue)
+  // so normal gameplay text never triggers false popups!
+  const isSpreadHorizontally = (arr: Array<{ xRatio: number }>): boolean => {
+    if (arr.length < 2) return false;
+    const xs = arr.map((h) => h.xRatio);
+    return Math.max(...xs) - Math.min(...xs) >= 0.14;
+  };
+
+  const validAugForAuto = !isAutoWatch || isSpreadHorizontally(augHits) || (augHits.length >= 1 && hasSelectionCue);
+  const validItemForAuto = !isAutoWatch || isSpreadHorizontally(itemHits) || (itemHits.length >= 1 && hasSelectionCue);
+
+  const effAugHits = validAugForAuto ? augHits : [];
+  const effItemHits = validItemForAuto ? itemHits : [];
+
   // Pick whichever category had stronger matches
   const useItems =
     mode === 'item' ||
-    (mode === 'auto' && itemHits.length > augHits.length && itemHits.length > 0);
+    (mode === 'auto' && effItemHits.length > effAugHits.length && effItemHits.length > 0);
 
-  if (useItems && itemHits.length > 0) {
-    const picked = itemHits
+  if (useItems && effItemHits.length > 0) {
+    const picked = effItemHits
       .sort((a, b) => a.xRatio - b.xRatio)
       .slice(0, 4)
-      .map((h) =>
-        evaluateAdvisorOption({
+      .map((h) => ({
+        ...evaluateAdvisorOption({
           kind: 'item',
           item: h.item,
           pinnedComp,
@@ -428,18 +479,19 @@ export function matchOcrLinesToGameElements(params: {
           champions,
           traits,
           lang
-        })
-      );
+        }),
+        slotPosition: xRatioToSlot(h.xRatio)
+      }));
     markBestPick(picked);
     return { detectedKind: 'item', options: picked, shopHits };
   }
 
-  if (augHits.length > 0) {
-    const picked = augHits
+  if (effAugHits.length > 0) {
+    const picked = effAugHits
       .sort((a, b) => a.xRatio - b.xRatio)
       .slice(0, 3)
-      .map((h) =>
-        evaluateAdvisorOption({
+      .map((h) => ({
+        ...evaluateAdvisorOption({
           kind: 'augment',
           augment: h.aug,
           pinnedComp,
@@ -447,8 +499,9 @@ export function matchOcrLinesToGameElements(params: {
           champions,
           traits,
           lang
-        })
-      );
+        }),
+        slotPosition: xRatioToSlot(h.xRatio)
+      }));
     markBestPick(picked);
     return { detectedKind: 'augment', options: picked, shopHits };
   }

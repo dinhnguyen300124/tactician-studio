@@ -178,6 +178,15 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             onChange={(v) => onUpdate({ autoAcceptQueue: v })}
           />
           <ToggleSwitch
+            label={
+              lang === 'vi'
+                ? 'Tự động phát hiện Lõi / Đồ / Shop (Auto-Watch)'
+                : 'Real-Time Auto-Watch (Augments / Items / Shop)'
+            }
+            checked={settings.autoWatchScreen}
+            onChange={(v) => onUpdate({ autoWatchScreen: v })}
+          />
+          <ToggleSwitch
             label={t(lang, 'settingsShopHint')}
             checked={settings.shopCardHint}
             onChange={(v) => onUpdate({ shopCardHint: v })}

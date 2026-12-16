@@ -25,8 +25,8 @@ import { DEFAULT_SETTINGS } from '../src/types/tft';
 import { LcuMonitor } from './lcu';
 import { syncCommunityDragon } from './cdragon';
 import { AppAutoUpdater } from './updater';
-import { ocrImageFileWithWindowsOcr } from './ocr';
-import type { ScreenScanResult } from './ocr';
+import { ocrImageFileWithWindowsOcr, windowsOcrWorker } from './ocr';
+import type { OcrLineBox, ScreenScanResult } from './ocr';
 import type { LiveDataState } from '../src/types/tft';
 
 interface PersistedStore {
@@ -48,6 +48,11 @@ let isQuitting = false;
 let latestLiveDataset: Partial<LiveDataState> | null = null;
 let lastLcuPhase: string | undefined;
 let topmostTimer: NodeJS.Timeout | null = null;
+let autoWatchTimer: NodeJS.Timeout | null = null;
+let isOcrScanInFlight = false;
+let lastAutoFrameSample: Uint8Array | null = null;
+let lastAutoOcrAt = 0;
+let autoFrameFlip = 0;
 
 let store: PersistedStore = {
   settings: { ...DEFAULT_SETTINGS },
@@ -217,8 +222,12 @@ function toggleOverlayWindow(forceShow?: boolean): boolean {
   if (shouldShow) {
     overlayWindow.setAlwaysOnTop(true, 'screen-saver');
     overlayWindow.showInactive();
+    if (store.settings.autoWatchScreen) {
+      windowsOcrWorker.warmup();
+    }
   } else {
     overlayWindow.hide();
+    lastAutoFrameSample = null;
   }
   broadcast('event:overlayVisibility', shouldShow);
   return shouldShow;
@@ -280,56 +289,163 @@ function registerGlobalHotkeys(): void {
   });
 }
 
-async function captureAndScanScreen(): Promise<ScreenScanResult> {
+interface NormRect {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+function getOverlayNormalizedRect(): NormRect | null {
+  if (!overlayWindow || overlayWindow.isDestroyed() || !overlayWindow.isVisible()) return null;
+  const primary = screen.getPrimaryDisplay();
+  const pb = primary.bounds;
+  if (!pb.width || !pb.height) return null;
+  const ob = overlayWindow.getBounds();
+  return {
+    x0: Math.max(0, (ob.x - pb.x) / pb.width - 0.01),
+    y0: Math.max(0, (ob.y - pb.y) / pb.height - 0.01),
+    x1: Math.min(1, (ob.x + ob.width - pb.x) / pb.width + 0.01),
+    y1: Math.min(1, (ob.y + ob.height - pb.y) / pb.height + 0.01)
+  };
+}
+
+function isInsideRect(xRatio: number, yRatio: number, rect: NormRect | null): boolean {
+  if (!rect) return false;
+  return xRatio >= rect.x0 && xRatio <= rect.x1 && yRatio >= rect.y0 && yRatio <= rect.y1;
+}
+
+function sampleFrameSignature(
+  bitmap: Buffer,
+  width: number,
+  height: number,
+  excludeRect: NormRect | null
+): Uint8Array {
+  // Sample 10x8 grid across the Augment/Anvil + Shop zones (excluding our own Overlay)
+  const cols = 10;
+  const rows = 8;
+  const out = new Uint8Array(cols * rows * 3);
+  let k = 0;
+  for (let r = 0; r < rows; r++) {
+    const yRatio = 0.2 + (r / (rows - 1)) * 0.76; // 0.20..0.96
+    const py = Math.min(height - 1, Math.max(0, Math.floor(yRatio * height)));
+    for (let c = 0; c < cols; c++) {
+      const xRatio = 0.16 + (c / (cols - 1)) * 0.68; // 0.16..0.84
+      if (isInsideRect(xRatio, yRatio, excludeRect)) {
+        out[k++] = 0;
+        out[k++] = 0;
+        out[k++] = 0;
+        continue;
+      }
+      const px = Math.min(width - 1, Math.max(0, Math.floor(xRatio * width)));
+      const idx = (py * width + px) * 4;
+      out[k++] = bitmap[idx] || 0;
+      out[k++] = bitmap[idx + 1] || 0;
+      out[k++] = bitmap[idx + 2] || 0;
+    }
+  }
+  return out;
+}
+
+function frameMeanDelta(a: Uint8Array, b: Uint8Array): number {
+  if (a.length !== b.length || a.length === 0) return 255;
+  let sum = 0;
+  for (let i = 0; i < a.length; i++) {
+    sum += Math.abs(a[i] - b[i]);
+  }
+  return sum / a.length;
+}
+
+async function captureAndScanScreen(mode: 'manual' | 'auto' = 'manual'): Promise<ScreenScanResult | null> {
+  if (isOcrScanInFlight) return null;
+  isOcrScanInFlight = true;
   const started = Date.now();
   const wasVisible = Boolean(overlayWindow && !overlayWindow.isDestroyed() && overlayWindow.isVisible());
-  if (wasVisible && overlayWindow) {
+
+  // Only hide overlay momentarily during manual Alt+S scans; NEVER flicker during auto-watch!
+  const hideForManual = mode === 'manual' && wasVisible && overlayWindow;
+  if (hideForManual && overlayWindow) {
     overlayWindow.setOpacity(0);
-    await new Promise((r) => setTimeout(r, 60));
+    await new Promise((r) => setTimeout(r, 45));
   }
 
+  const excludeRect = mode === 'auto' ? getOverlayNormalizedRect() : null;
   let imgPath = '';
   try {
     const primary = screen.getPrimaryDisplay();
     const scale = primary.scaleFactor || 1;
-    const width = Math.min(1920, Math.round(primary.size.width * scale));
-    const height = Math.min(1080, Math.round(primary.size.height * scale));
+    const maxW = mode === 'auto' ? 1600 : 1920;
+    const maxH = mode === 'auto' ? 900 : 1080;
+    const width = Math.min(maxW, Math.round(primary.size.width * scale));
+    const height = Math.min(maxH, Math.round(primary.size.height * scale));
     const sources = await desktopCapturer.getSources({
       types: ['screen'],
       thumbnailSize: { width, height }
     });
     const src = sources[0];
     if (!src) {
-      return { ok: false, lines: [], durationMs: Date.now() - started, error: 'NO_SCREEN_SOURCE' };
+      return { ok: false, lines: [], durationMs: Date.now() - started, source: mode, error: 'NO_SCREEN_SOURCE' };
     }
-    imgPath = path.join(os.tmpdir(), `tactician_ocr_${Date.now()}.png`);
+
+    if (mode === 'auto') {
+      const sz = src.thumbnail.getSize();
+      const bmp = src.thumbnail.toBitmap();
+      const sig = sampleFrameSignature(bmp, sz.width, sz.height, excludeRect);
+      const now = Date.now();
+      if (lastAutoFrameSample && frameMeanDelta(sig, lastAutoFrameSample) < 4.2 && now - lastAutoOcrAt < 5500) {
+        return null; // Screen virtually unchanged — skip OCR to save CPU!
+      }
+      lastAutoFrameSample = sig;
+      lastAutoOcrAt = now;
+    }
+
+    autoFrameFlip = (autoFrameFlip + 1) % 2;
+    imgPath = path.join(os.tmpdir(), `tactician_ocr_${mode}_${autoFrameFlip}.png`);
     fs.writeFileSync(imgPath, src.thumbnail.toPNG());
-    return await ocrImageFileWithWindowsOcr(imgPath);
+    const rawResult = await ocrImageFileWithWindowsOcr(imgPath);
+    const filteredLines: OcrLineBox[] = excludeRect
+      ? rawResult.lines.filter((l) => !isInsideRect(l.xRatio, l.yRatio, excludeRect))
+      : rawResult.lines;
+
+    return {
+      ...rawResult,
+      lines: filteredLines,
+      source: mode
+    };
   } catch (err) {
     return {
       ok: false,
       lines: [],
       durationMs: Date.now() - started,
+      source: mode,
       error: err instanceof Error ? err.message : 'CAPTURE_FAILED'
     };
   } finally {
-    if (overlayWindow && !overlayWindow.isDestroyed()) {
+    if (hideForManual && overlayWindow && !overlayWindow.isDestroyed()) {
       overlayWindow.setOpacity(1);
     }
-    if (imgPath) {
-      try {
-        if (fs.existsSync(imgPath)) fs.unlinkSync(imgPath);
-      } catch {
-        // Ignore cleanup error
-      }
-    }
+    isOcrScanInFlight = false;
   }
 }
 
 async function triggerScreenScanAndShowOverlay(): Promise<void> {
-  const result = await captureAndScanScreen();
+  const result = await captureAndScanScreen('manual');
+  if (!result) return;
   toggleOverlayWindow(true);
   if (overlayWindow && !overlayWindow.isDestroyed()) {
+    overlayWindow.webContents.send('event:screenScanResult', result);
+  }
+}
+
+async function runAutoWatchTick(): Promise<void> {
+  if (!store.settings.autoWatchScreen) return;
+  if (!overlayWindow || overlayWindow.isDestroyed() || !overlayWindow.isVisible()) return;
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()) return;
+  if (isOcrScanInFlight) return;
+
+  const result = await captureAndScanScreen('auto');
+  if (!result || !result.ok) return;
+  if (overlayWindow && !overlayWindow.isDestroyed() && overlayWindow.isVisible()) {
     overlayWindow.webContents.send('event:screenScanResult', result);
   }
 }
@@ -507,7 +623,10 @@ function registerIpcHandlers(): void {
   });
 
   // Safe Windows Screen OCR Scanner (Augment / Artifact / Shop Advisor)
-  ipcMain.handle('ocr:scanScreen', async () => captureAndScanScreen());
+  ipcMain.handle('ocr:scanScreen', async () => {
+    const res = await captureAndScanScreen('manual');
+    return res || { ok: false, lines: [], durationMs: 0, source: 'manual', error: 'SCAN_BUSY' };
+  });
 
   // LCU API
   ipcMain.handle('lcu:getStatus', () => lcuMonitor.getStatus());
@@ -606,10 +725,17 @@ if (!gotSingleInstanceLock) {
         overlayWindow.setAlwaysOnTop(true, 'screen-saver');
       }
     }, 2500);
+
+    // Real-time Auto-Watch screen scanner (zero-flicker, frame-diff gated, warm persistent WinRT OCR)
+    autoWatchTimer = setInterval(() => {
+      void runAutoWatchTick();
+    }, 1400);
   });
 
   app.on('will-quit', () => {
     if (topmostTimer) clearInterval(topmostTimer);
+    if (autoWatchTimer) clearInterval(autoWatchTimer);
+    windowsOcrWorker.dispose();
     globalShortcut.unregisterAll();
     lcuMonitor.stop();
   });
