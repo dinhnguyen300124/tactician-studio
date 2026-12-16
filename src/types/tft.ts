@@ -1,0 +1,232 @@
+export type Language = 'vi' | 'en';
+
+export type Tier = 'S' | 'A' | 'B' | 'C';
+
+export type ItemCategory = 'component' | 'craftable' | 'artifact' | 'radiant' | 'emblem' | 'support';
+
+export interface TftTrait {
+  id: string;
+  name: string;
+  nameVi?: string;
+  description: string;
+  icon?: string;
+  breakpoints: number[]; // e.g., [2, 4, 6]
+}
+
+export interface TftChampion {
+  id: string;
+  apiName: string;
+  name: string;
+  cost: 1 | 2 | 3 | 4 | 5;
+  traits: string[];
+  role: 'Tank' | 'AD Carry' | 'AP Carry' | 'Fighter' | 'Assassin' | 'Support';
+  icon?: string;
+  abilityName: string;
+  abilityDesc: string;
+  stats: {
+    hp: number;
+    mana: number;
+    initialMana: number;
+    ad: number;
+    as: number;
+    armor: number;
+    mr: number;
+    range: number;
+  };
+  bisItems: string[]; // item ids
+  altItems: string[]; // item ids
+  bestArtifacts?: string[]; // artifact ids
+}
+
+export interface TftItem {
+  id: string;
+  apiName: string;
+  name: string;
+  nameVi: string;
+  category: ItemCategory;
+  tier?: Tier;
+  avgPlace?: number;
+  top4Rate?: number;
+  winRate?: number;
+  description: string;
+  descriptionVi: string;
+  statsText?: string;
+  composition?: [string, string]; // 2 component ids if craftable
+  icon?: string;
+  bestHolders?: string[]; // champion ids
+  synergyTags?: string[]; // e.g., ['AD', 'AS', 'AP', 'Tank', 'Mana', 'Crit', 'Sustain']
+}
+
+export interface TftAugment {
+  id: string;
+  name: string;
+  nameVi: string;
+  rarity: 'silver' | 'gold' | 'prismatic';
+  tier: Tier;
+  avgPlace: number;
+  top4Rate: number;
+  winRate: number;
+  description: string;
+  descriptionVi: string;
+  icon?: string;
+  tags: string[];
+  recommendedComps?: string[];
+}
+
+export interface BoardUnit {
+  championId: string;
+  row: number; // 0..3 (0 = frontline, 3 = backline)
+  col: number; // 0..6
+  stars: 1 | 2 | 3;
+  items: string[];
+  isCarry?: boolean;
+}
+
+export interface TeamComp {
+  id: string;
+  name: string;
+  nameVi: string;
+  tier: Tier;
+  playstyle: 'Fast 8' | 'Fast 9' | 'Slow Roll 6' | 'Slow Roll 7' | 'Hyper Roll 5' | 'Flex';
+  difficulty: 'Dễ' | 'Trung bình' | 'Khó';
+  avgPlace: number;
+  top4Rate: number;
+  winRate: number;
+  pickRate: number;
+  units: BoardUnit[];
+  coreArtifacts: string[]; // artifact ids that spike this comp
+  coreEmblems: string[]; // emblem/trait ids
+  coreComponents: string[]; // priority components
+  coreAugments: string[]; // augment ids
+  gameplanVi: string[];
+  gameplanEn: string[];
+  isCustom?: boolean;
+  createdAt?: number;
+}
+
+export interface AppSettings {
+  language: Language;
+  launchAtStartup: boolean;
+  inGameAnimations: boolean;
+  overlayWindowMode: boolean;
+  overlayOpacity: number; // 0.35..1
+  overlayClickThrough: boolean;
+  // Game features
+  autoAcceptQueue: boolean;
+  shopCardHint: boolean;
+  matchHistoryEnabled: boolean;
+  artifactRadiantRankings: boolean;
+  augmentDataEnabled: boolean;
+  artifactCompMatcher: boolean;
+  // Advanced (100% Free & Unlocked)
+  mark3Star: boolean;
+  alert3Star: boolean;
+  alert3StarSound: boolean;
+  alert3StarThreshold: number; // default 6 copies
+  poolTracker: boolean;
+  smartArtifactMatcher: boolean;
+  // Global Hotkeys (Electron Accelerator format)
+  hotkeyToggleOverlay: string;
+  hotkeyShowMain: string;
+  hotkeyArtifactMatcher: string;
+  hotkeyToggleLock: string;
+  // Auto-Update via GitHub Releases
+  autoCheckUpdates: boolean;
+  autoDownloadUpdates: boolean;
+  updateRepo: string; // e.g., "username/tactician-studio"
+}
+
+export const DEFAULT_SETTINGS: AppSettings = {
+  language: 'vi',
+  launchAtStartup: false,
+  inGameAnimations: true,
+  overlayWindowMode: true,
+  overlayOpacity: 0.92,
+  overlayClickThrough: false,
+  autoAcceptQueue: false,
+  shopCardHint: true,
+  matchHistoryEnabled: true,
+  artifactRadiantRankings: true,
+  augmentDataEnabled: true,
+  artifactCompMatcher: true,
+  mark3Star: true,
+  alert3Star: true,
+  alert3StarSound: true,
+  alert3StarThreshold: 6,
+  poolTracker: true,
+  smartArtifactMatcher: true,
+  hotkeyToggleOverlay: 'Alt+Q',
+  hotkeyShowMain: 'CommandOrControl+`',
+  hotkeyArtifactMatcher: 'Alt+F6',
+  hotkeyToggleLock: 'Alt+L',
+  autoCheckUpdates: true,
+  autoDownloadUpdates: true,
+  updateRepo: 'dinhnguyen300124/tactician-studio'
+};
+
+export interface UpdateState {
+  status: 'idle' | 'checking' | 'available' | 'not-available' | 'downloading' | 'downloaded' | 'error';
+  currentVersion: string;
+  latestVersion?: string;
+  progressPercent?: number;
+  bytesPerSecond?: number;
+  releaseNotes?: string;
+  error?: string;
+  isPackaged: boolean;
+  repo: string;
+}
+
+export interface TrackedUnitState {
+  championId: string;
+  owned: number;       // copies you own (0..9)
+  opponents: number;   // copies scouted on opponent boards/benches
+  marked3Star: boolean;
+  opponentNear3Star: boolean; // flag when an opponent holds >= threshold copies
+}
+
+export interface LcuStatus {
+  connected: boolean;
+  summonerName?: string;
+  tagLine?: string;
+  phase?: string; // None, Lobby, Matchmaking, ReadyCheck, InProgress, etc.
+  autoAcceptCount: number;
+  lastError?: string;
+}
+
+export interface LcuMatchRecord {
+  matchId: string;
+  timestamp: number;
+  placement: number;
+  level: number;
+  queueName: string;
+  durationSec: number;
+  units: { championId: string; name: string; tier: number; rarity: number }[];
+  traits: { name: string; numUnits: number; style: number }[];
+}
+
+export interface LiveDataState {
+  source: 'communitydragon' | 'builtin';
+  setNumber: number;
+  setName: string;
+  patch: string;
+  lastUpdated: number;
+  champions: TftChampion[];
+  traits: TftTrait[];
+  items: TftItem[];
+  augments: TftAugment[];
+  comps: TeamComp[];
+}
+
+export interface CaptureSourceInfo {
+  id: string;
+  name: string;
+  thumbnailDataUrl: string;
+  isGameLikely: boolean;
+}
+
+export interface SavedRecording {
+  fileName: string;
+  filePath: string;
+  sizeBytes: number;
+  createdAt: number;
+}
