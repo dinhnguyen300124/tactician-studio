@@ -28,7 +28,21 @@ jobs:
       - name: Typecheck & Build
         run: npm run typecheck && npm run build
 
-      - name: Package & Publish to GitHub Releases
+      - name: Package & Upload Draft Release to GitHub
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: npx electron-builder --win --publish always
+
+      - name: Publish Release Atomically (after latest.yml & exe finish uploading)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = "application/vnd.github+json" }
+          $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/${{ github.repository }}/releases?per_page=10" -Headers $headers
+          $rel = $releases | Where-Object { $_.tag_name -eq $tag } | Select-Object -First 1
+          if (-not $rel) { throw "Draft release for $tag not found" }
+          $body = @{ draft = $false; make_latest = "true" } | ConvertTo-Json
+          Invoke-RestMethod -Method Patch -Uri "https://api.github.com/repos/${{ github.repository }}/releases/$($rel.id)" -Headers $headers -Body $body -ContentType "application/json" | Out-Null
+          Write-Host "Published release $tag (id=$($rel.id)) atomically!"

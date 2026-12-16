@@ -34,6 +34,15 @@ export const DEFAULT_CHAMPS_PER_COST: Record<ChampionCost, number> = {
   7: 4
 };
 
+export const BEST_ROLL_LEVEL_BY_COST: Record<ChampionCost, number> = {
+  1: 5,
+  2: 6,
+  3: 7,
+  4: 8,
+  5: 9,
+  7: 10
+};
+
 export interface RollProbabilityResult {
   poolSize: number;
   copiesLeft: number;
@@ -41,8 +50,11 @@ export interface RollProbabilityResult {
   perSlotChance: number;     // 0..100% chance a single shop slot is this exact champion
   perShopAtLeastOne: number; // 0..100% chance of seeing >= 1 copy in 5 slots (1 roll / 2 gold)
   expectedGoldPerCopy: number; // expected gold to hit 1 copy
+  expectedGoldTo3Star: number; // expected roll gold to hit remaining copies to 3★
+  bestRollLevel: number;
   canStill3Star: boolean;    // whether owned + remaining >= 9
   copiesNeededFor3Star: number;
+  is3StarCompleted: boolean;
 }
 
 export function calculateRollOdds(params: {
@@ -85,6 +97,25 @@ export function calculateRollOdds(params: {
 
   const copiesNeededFor3Star = Math.max(0, 9 - owned);
   const canStill3Star = owned + copiesLeft >= 9;
+  const is3StarCompleted = owned >= 9;
+  const bestRollLevel = BEST_ROLL_LEVEL_BY_COST[cost];
+
+  // Expected roll gold for remaining copies up to 3★ (accounting for shrinking remaining copies)
+  let expectedGoldTo3Star = 0;
+  if (!is3StarCompleted && canStill3Star && pTier > 0) {
+    for (let k = 0; k < copiesNeededFor3Star; k++) {
+      const rem = copiesLeft - k;
+      const tot = Math.max(1, totalPoolForTier - k);
+      const pStep = Math.min(1, pTier * (rem / tot));
+      if (pStep <= 0) {
+        expectedGoldTo3Star = Infinity;
+        break;
+      }
+      expectedGoldTo3Star += 2 / (5 * pStep);
+    }
+  } else if (!canStill3Star) {
+    expectedGoldTo3Star = Infinity;
+  }
 
   return {
     poolSize,
@@ -93,8 +124,11 @@ export function calculateRollOdds(params: {
     perSlotChance: pSlot * 100,
     perShopAtLeastOne: pAtLeastOneIn5 * 100,
     expectedGoldPerCopy,
+    expectedGoldTo3Star,
+    bestRollLevel,
     canStill3Star,
-    copiesNeededFor3Star
+    copiesNeededFor3Star,
+    is3StarCompleted
   };
 }
 

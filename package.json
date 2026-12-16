@@ -52,7 +52,7 @@
         "provider": "github",
         "owner": "dinhnguyen300124",
         "repo": "tactician-studio",
-        "releaseType": "release"
+        "releaseType": "draft"
       }
     ],
     "win": {

@@ -120,6 +120,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   const prevShopSlotsRef = useRef<Map<number, string>>(new Map());
   const recentVanishedShopRef = useRef<Map<number, string>>(new Map());
   const lastAutoStageBucketRef = useRef<BoardStage | null>(null);
+  const lastShop3StarSoundKeyRef = useRef<string>('');
   const toastTimerRef = useRef<number | null>(null);
 
   const champMap = useMemo(() => new Map(champions.map((c) => [c.id, c])), [champions]);
@@ -199,6 +200,23 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
         const currSlots = new Map<number, string>();
         for (const h of matched.shopHits) {
           currSlots.set(h.slotIndex, h.champion.id);
+        }
+
+        // Play soft chime when a 3★ recruitment target appears in a fresh Shop!
+        const shop3StarHits = matched.shopHits.filter(
+          (h) => h.marked3Star && (trackedUnits[h.champion.id]?.owned ?? 0) < 9
+        );
+        const soundSig = shop3StarHits.map((h) => `${h.slotIndex}:${h.champion.id}`).join('|');
+        if (
+          shop3StarHits.length > 0 &&
+          soundSig !== lastShop3StarSoundKeyRef.current &&
+          settings.alert3Star &&
+          settings.alert3StarSound
+        ) {
+          lastShop3StarSoundKeyRef.current = soundSig;
+          playAlertTone();
+        } else if (shop3StarHits.length === 0) {
+          lastShop3StarSoundKeyRef.current = '';
         }
 
         const diff = detectShopPurchaseDiff(
@@ -1217,8 +1235,8 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
               </div>
               <div className="text-[9.5px] text-slate-300">
                 {lang === 'vi'
-                  ? 'Khi scout nhà đối thủ: bấm nhanh +2★ (+3 con) hoặc chuột trái +1 / chuột phải -1 vào số.'
-                  : 'When scouting opponents: 1-click +2★ (+3 copies), or left-click +1 / right-click -1 on counts.'}
+                  ? 'Bấm ngôi sao ★ để bật Chiêu Mộ 3★ (báo vàng + âm thanh khi Shop ra). Nút +2★ (+3) / 3★ (=9) giúp đánh dấu 1 chạm.'
+                  : 'Click ★ to enable 3★ Recruitment (shop alert + gold calc). Use +2★ (+3) / 3★ (=9) for 1-click scouting.'}
               </div>
               {autoBuyToast && (
                 <div className="text-[10px] font-bold text-amber-300 pt-0.5">{autoBuyToast}</div>
@@ -1357,6 +1375,19 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                           >
                             +2★
                           </button>
+                          <button
+                            onClick={() =>
+                              mutateUnit(champ.id, (u) => ({ ...u, owned: u.owned >= 9 ? 0 : 9, marked3Star: true }))
+                            }
+                            title={lang === 'vi' ? 'Đặt nhanh đã lên 3★ (9/9)' : 'Toggle 3★ completed (9/9)'}
+                            className={`px-1 h-4 rounded text-[8.5px] font-black ${
+                              state.owned >= 9
+                                ? 'bg-amber-400 text-slate-950'
+                                : 'bg-slate-800 hover:bg-amber-500 text-amber-300 hover:text-slate-950'
+                            }`}
+                          >
+                            3★
+                          </button>
                         </div>
                       </div>
 
@@ -1399,10 +1430,65 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                           >
                             +2★
                           </button>
+                          <button
+                            onClick={() =>
+                              mutateUnit(champ.id, (u) => ({
+                                ...u,
+                                opponents: u.opponents >= 9 ? 0 : Math.min(odds.poolSize, 9)
+                              }))
+                            }
+                            title={lang === 'vi' ? 'Đối thủ đã lên 3★ (9 bản sao)' : 'Opponent hit 3★ (9 copies)'}
+                            className={`px-1 h-4 rounded text-[8.5px] font-black ${
+                              state.opponents >= 9
+                                ? 'bg-rose-500 text-white'
+                                : 'bg-slate-800 hover:bg-rose-600 text-rose-300 hover:text-white'
+                            }`}
+                          >
+                            3★
+                          </button>
                         </div>
                       </div>
                     </div>
                   </div>
+
+                  {/* 3-Star Recruitment Plan Strip for Marked 3★ Targets */}
+                  {state.marked3Star && (
+                    <div
+                      className={`mt-1.5 px-2 py-1 rounded-lg border text-[9.5px] flex items-center justify-between gap-1.5 ${
+                        odds.is3StarCompleted
+                          ? 'bg-amber-400/20 border-amber-400/70 text-amber-200 font-bold'
+                          : !odds.canStill3Star
+                          ? 'bg-rose-500/20 border-rose-500/60 text-rose-200 font-bold'
+                          : 'bg-amber-950/35 border-amber-500/30 text-amber-200'
+                      }`}
+                    >
+                      {odds.is3StarCompleted ? (
+                        <span>✨ {lang === 'vi' ? 'ĐÃ DÁT VÀNG 3★ (9/9)!' : '3★ COMPLETED (9/9)!'}</span>
+                      ) : !odds.canStill3Star ? (
+                        <span>
+                          🚫{' '}
+                          {lang === 'vi'
+                            ? `KHÔNG ĐỦ BỂ 3★ (chỉ còn ${odds.copiesLeft} con) — đổi bài / lên cấp!`
+                            : `CANNOT 3★ (only ${odds.copiesLeft} left) — pivot/level!`}
+                        </span>
+                      ) : (
+                        <>
+                          <span>
+                            ★{' '}
+                            {lang === 'vi'
+                              ? `Chiêu mộ 3★: ${state.owned}/9 (thiếu ${odds.copiesNeededFor3Star})`
+                              : `3★ Hunt: ${state.owned}/9 (need ${odds.copiesNeededFor3Star})`}
+                          </span>
+                          <span className="text-sky-300 font-bold shrink-0">
+                            {Number.isFinite(odds.expectedGoldTo3Star)
+                              ? `~${Math.round(odds.expectedGoldTo3Star)}🟡`
+                              : '—'}{' '}
+                            • Lv {odds.bestRollLevel}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  )}
 
                   <div className="mt-2 h-1.5 rounded-full bg-slate-800 overflow-hidden">
                     <div
@@ -1484,19 +1570,32 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
 
       {/* Live Auto Shop Hint Strip when Auto-Watch spots Pinned/3-Star Units on ANY tab */}
       {settings.shopCardHint && priorityShopHits.length > 0 && tab !== 'advisor' && (
-        <div className="px-2.5 py-1.5 bg-emerald-950/75 border-t border-emerald-500/50 flex items-center gap-1.5 overflow-x-auto">
-          <span className="text-[9px] font-black text-emerald-300 uppercase shrink-0">
-            {lang === 'vi' ? 'MUA SHOP:' : 'SHOP:'}
+        <div className="px-2.5 py-1.5 bg-gradient-to-r from-amber-950/85 to-emerald-950/85 border-t border-amber-400/60 flex items-center gap-1.5 overflow-x-auto">
+          <span className="text-[9px] font-black text-amber-300 uppercase shrink-0">
+            {priorityShopHits.some((h) => h.marked3Star)
+              ? lang === 'vi'
+                ? '★ CHIÊU MỘ 3★:'
+                : '★ 3★ IN SHOP:'
+              : lang === 'vi'
+              ? 'MUA SHOP:'
+              : 'SHOP:'}
           </span>
-          {priorityShopHits.map((hit, idx) => (
-            <span
-              key={`live-shop-${hit.champion.id}-${idx}`}
-              className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/60 text-[10px] font-extrabold text-amber-200 shrink-0"
-            >
-              {hit.marked3Star ? '★ 3★ ' : '✓ '}
-              {hit.champion.name}
-            </span>
-          ))}
+          {priorityShopHits.map((hit, idx) => {
+            const curOwned = trackedUnits[hit.champion.id]?.owned ?? 0;
+            const need = Math.max(0, 9 - curOwned);
+            return (
+              <span
+                key={`live-shop-${hit.champion.id}-${idx}`}
+                className={`px-1.5 py-0.5 rounded border text-[10px] font-extrabold shrink-0 ${
+                  hit.marked3Star
+                    ? 'bg-amber-400/25 border-amber-300 text-amber-200 animate-pulse'
+                    : 'bg-emerald-500/20 border-emerald-400/60 text-emerald-200'
+                }`}
+              >
+                {hit.marked3Star ? `★ ${hit.champion.name} (${curOwned}/9${need > 0 ? `, -${need}` : ''})` : `✓ ${hit.champion.name}`}
+              </span>
+            );
+          })}
         </div>
       )}
 
