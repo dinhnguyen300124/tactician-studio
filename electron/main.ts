@@ -416,9 +416,9 @@ function registerIpcHandlers(): void {
     });
   });
 
-  // Live CommunityDragon Sync
-  ipcMain.handle('data:syncLive', async (_e, lang: Language) => {
-    return syncCommunityDragon(lang, app.getPath('userData'));
+  // Live MetaTFT + Riot Data Dragon Sync
+  ipcMain.handle('data:syncLive', async (_e, lang: Language, rankTier?: 'diamond_plus' | 'all') => {
+    return syncCommunityDragon(lang, app.getPath('userData'), rankTier || store.settings.metaRankTier || 'diamond_plus');
   });
 
   // LCU API

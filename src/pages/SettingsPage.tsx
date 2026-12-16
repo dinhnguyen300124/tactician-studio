@@ -315,14 +315,33 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           </span>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
           <ToggleSwitch
-            label={lang === 'vi' ? 'Tự động kiểm tra cập nhật khi mở ứng dụng' : 'Auto-check updates on launch'}
+            label={lang === 'vi' ? 'Đồng bộ MetaTFT tự động theo thời gian thực' : 'Real-time MetaTFT auto-sync'}
+            checked={settings.autoSyncMeta}
+            onChange={(v) => onUpdate({ autoSyncMeta: v })}
+          />
+          <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-canvas/80 border border-borderSubtle">
+            <span className="text-xs font-medium text-slate-200">
+              {lang === 'vi' ? 'Chu kỳ đồng bộ MetaTFT' : 'MetaTFT Sync Interval'}
+            </span>
+            <select
+              value={settings.metaSyncIntervalMin}
+              onChange={(e) => onUpdate({ metaSyncIntervalMin: Number(e.target.value) })}
+              className="bg-card border border-borderSubtle rounded-lg px-2.5 py-1 text-xs text-emerald-300 font-bold"
+            >
+              <option value={5}>5 {lang === 'vi' ? 'phút' : 'min'}</option>
+              <option value={10}>10 {lang === 'vi' ? 'phút' : 'min'}</option>
+              <option value={30}>30 {lang === 'vi' ? 'phút' : 'min'}</option>
+            </select>
+          </div>
+          <ToggleSwitch
+            label={lang === 'vi' ? 'Tự động kiểm tra cập nhật app (GitHub)' : 'Auto-check app updates (GitHub)'}
             checked={settings.autoCheckUpdates}
             onChange={(v) => onUpdate({ autoCheckUpdates: v })}
           />
           <ToggleSwitch
-            label={lang === 'vi' ? 'Tự động tải bản cập nhật ở nền' : 'Auto-download updates in background'}
+            label={lang === 'vi' ? 'Tự động tải bản cập nhật app ở nền' : 'Auto-download app updates'}
             checked={settings.autoDownloadUpdates}
             onChange={(v) => onUpdate({ autoDownloadUpdates: v })}
           />

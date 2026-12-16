@@ -136,6 +136,10 @@ export interface AppSettings {
   autoCheckUpdates: boolean;
   autoDownloadUpdates: boolean;
   updateRepo: string; // e.g., "username/tactician-studio"
+  // Real-time MetaTFT Sync
+  autoSyncMeta: boolean;
+  metaSyncIntervalMin: number; // default 10 min
+  metaRankTier: 'diamond_plus' | 'all';
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -163,7 +167,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
   hotkeyToggleLock: 'Alt+L',
   autoCheckUpdates: true,
   autoDownloadUpdates: true,
-  updateRepo: 'dinhnguyen300124/tactician-studio'
+  updateRepo: 'dinhnguyen300124/tactician-studio',
+  autoSyncMeta: true,
+  metaSyncIntervalMin: 10,
+  metaRankTier: 'all'
 };
 
 export interface UpdateState {
@@ -207,10 +214,14 @@ export interface LcuMatchRecord {
 }
 
 export interface LiveDataState {
-  source: 'ddragon' | 'communitydragon' | 'builtin';
+  source: 'metatft-live' | 'ddragon' | 'communitydragon' | 'builtin';
   setNumber: number;
   setName: string;
   patch: string;
+  ddragonVersion?: string;
+  metaUpdatedAt?: number;
+  gamesAnalyzed?: number;
+  rankFilterLabel?: string;
   lastUpdated: number;
   champions: TftChampion[];
   traits: TftTrait[];

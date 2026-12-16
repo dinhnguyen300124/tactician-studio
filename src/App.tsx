@@ -104,8 +104,8 @@ export const App: React.FC = () => {
       setLcuStatus(lcu);
       setOverlayVisible(ovVis);
       setUpdateState(upd);
-      // Automatically sync latest live Riot Data Dragon Set 19 assets on startup
-      void syncWithDDragon(s.language);
+      // Automatically sync latest live MetaTFT + Riot Data Dragon Set data on startup
+      void syncWithDDragon(s.language, s.metaRankTier);
     };
     void bootstrap();
 
@@ -133,6 +133,16 @@ export const App: React.FC = () => {
     };
   }, []);
 
+  // Real-time background polling for MetaTFT updates (every N minutes)
+  useEffect(() => {
+    if (isOverlayRoute || !settings.autoSyncMeta) return;
+    const ms = Math.max(5, settings.metaSyncIntervalMin || 10) * 60 * 1000;
+    const timer = setInterval(() => {
+      void syncWithDDragon(settings.language, settings.metaRankTier);
+    }, ms);
+    return () => clearInterval(timer);
+  }, [isOverlayRoute, settings.autoSyncMeta, settings.metaSyncIntervalMin, settings.language, settings.metaRankTier]);
+
   const allComps = useMemo(() => [...customComps, ...dataset.comps], [customComps, dataset.comps]);
 
   const handleUpdateSettings = async (partial: Partial<AppSettings>) => {
@@ -152,46 +162,107 @@ export const App: React.FC = () => {
     await bridge.updateTrackedUnits(tracked, lv);
   };
 
-  const syncWithDDragon = async (targetLang: AppSettings['language']) => {
+  const syncWithDDragon = async (
+    targetLang: AppSettings['language'],
+    targetRank: AppSettings['metaRankTier'] = settings.metaRankTier
+  ) => {
     setSyncing(true);
     try {
-      const live = await bridge.syncLiveData(targetLang);
+      const live = await bridge.syncLiveData(targetLang, targetRank);
       if (live && live.champions && live.champions.length > 0) {
-        // Merge official Riot Data Dragon icons & all 94 Set 19 champions cleanly
-        const liveByApi = new Map(live.champions.map((c) => [c.apiName.toLowerCase(), c]));
-        const enrichedBuiltinChamps = BUILTIN_DATASET.champions.map((c) => {
-          const matched = liveByApi.get(c.apiName.toLowerCase());
-          return matched ? { ...c, icon: matched.icon || c.icon, cost: matched.cost } : c;
-        });
-        const existingApis = new Set(enrichedBuiltinChamps.map((c) => c.apiName.toLowerCase()));
-        const extraLiveChamps = live.champions.filter((c) => !existingApis.has(c.apiName.toLowerCase()));
+        // Index curated Set 19 items by apiName.toLowerCase() to preserve rich Vietnamese descriptions, recipes, tiers & synergyTags
+        const builtinItemByApi = new Map(BUILTIN_DATASET.items.map((it) => [it.apiName.toLowerCase(), it]));
+        const builtinIdToApi = new Map(BUILTIN_DATASET.items.map((it) => [it.id, it.apiName.toLowerCase()]));
+        const builtinChampByApi = new Map(BUILTIN_DATASET.champions.map((c) => [c.apiName.toLowerCase(), c]));
+        const builtinChampIdToApi = new Map(BUILTIN_DATASET.champions.map((c) => [c.id, c.apiName.toLowerCase()]));
 
-        // Merge official item icons + any extra live Artifacts / Radiants / Emblems
-        const liveItemByApi = new Map((live.items || []).map((i) => [i.apiName.toLowerCase(), i]));
-        const enrichedBuiltinItems = BUILTIN_DATASET.items.map((it) => {
-          const matched = liveItemByApi.get(it.apiName.toLowerCase());
-          return matched ? { ...it, icon: matched.icon || it.icon } : it;
+        // Build enriched live items using canonical apiName.toLowerCase() IDs so MetaTFT live builds match 100%
+        const mergedItems = (live.items || []).map((li) => {
+          const cur = builtinItemByApi.get(li.apiName.toLowerCase());
+          if (!cur) return li;
+          return {
+            ...cur,
+            id: li.id, // canonical apiName.toLowerCase()
+            name: li.name || cur.name,
+            nameVi: targetLang === 'vi' ? li.nameVi || cur.nameVi : cur.name,
+            icon: li.icon || cur.icon,
+            composition: cur.composition
+              ? ([
+                  builtinIdToApi.get(cur.composition[0]) || cur.composition[0],
+                  builtinIdToApi.get(cur.composition[1]) || cur.composition[1]
+                ] as [string, string])
+              : undefined,
+            bestHolders: cur.bestHolders?.map((cid) => builtinChampIdToApi.get(cid) || cid)
+          };
         });
-        const existingItemApis = new Set(enrichedBuiltinItems.map((i) => i.apiName.toLowerCase()));
-        const extraLiveItems = (live.items || []).filter((i) => !existingItemApis.has(i.apiName.toLowerCase()));
 
-        // Merge live augments after curated top augments
+        // Build enriched live champions using canonical apiName.toLowerCase() IDs
+        const mergedChamps = live.champions.map((lc) => {
+          const cur = builtinChampByApi.get(lc.apiName.toLowerCase());
+          return {
+            ...lc,
+            bisItems:
+              lc.bisItems.length > 0
+                ? lc.bisItems
+                : (cur?.bisItems || []).map((iid) => builtinIdToApi.get(iid) || iid),
+            altItems:
+              lc.altItems.length > 0
+                ? lc.altItems
+                : (cur?.altItems || []).map((iid) => builtinIdToApi.get(iid) || iid),
+            bestArtifacts: (cur?.bestArtifacts || []).map((aid) => builtinIdToApi.get(aid) || aid)
+          };
+        });
+        const mergedChampMap = new Map(mergedChamps.map((c) => [c.id, c]));
+
+        // Merge live MetaTFT comps (if available) and auto-populate coreArtifacts from carries for Smart Matcher
+        const finalComps =
+          live.comps && live.comps.length > 0
+            ? live.comps.map((comp) => {
+                const artSet = new Set<string>(comp.coreArtifacts);
+                for (const u of comp.units) {
+                  const ch = mergedChampMap.get(u.championId);
+                  for (const aid of ch?.bestArtifacts || []) {
+                    artSet.add(aid);
+                  }
+                }
+                return {
+                  ...comp,
+                  coreArtifacts: [...artSet].slice(0, 4)
+                };
+              })
+            : BUILTIN_DATASET.comps;
+
         const existingAugNames = new Set(BUILTIN_DATASET.augments.map((a) => a.nameVi.toLowerCase()));
         const extraLiveAugs = (live.augments || [])
           .filter((a) => !existingAugNames.has(a.nameVi.toLowerCase()))
-          .slice(0, 120);
+          .slice(0, 140);
 
         setDataset((prev) => ({
           ...prev,
-          source: 'ddragon',
+          source: live.source || 'metatft-live',
           setNumber: live.setNumber || 19,
           setName: live.setName || prev.setName,
           patch: live.patch || prev.patch,
+          ddragonVersion: live.ddragonVersion,
+          metaUpdatedAt: live.metaUpdatedAt || Date.now(),
+          gamesAnalyzed: live.gamesAnalyzed,
+          rankFilterLabel: live.rankFilterLabel,
           lastUpdated: Date.now(),
-          champions: [...enrichedBuiltinChamps, ...extraLiveChamps],
-          items: [...enrichedBuiltinItems, ...extraLiveItems],
-          augments: [...BUILTIN_DATASET.augments, ...extraLiveAugs]
+          champions: mergedChamps,
+          traits: live.traits && live.traits.length > 0 ? live.traits : prev.traits,
+          items: mergedItems.length > 0 ? mergedItems : prev.items,
+          augments: [...BUILTIN_DATASET.augments, ...extraLiveAugs],
+          comps: finalComps
         }));
+
+        // Update pinned comp to newest Set comp if pinned comp no longer exists in live roster
+        if (finalComps.length > 0) {
+          setPinnedComp((prevPin) => {
+            if (!prevPin) return finalComps[0];
+            const stillValid = prevPin.units.some((u) => mergedChampMap.has(u.championId));
+            return stillValid ? prevPin : finalComps[0];
+          });
+        }
       }
     } finally {
       setSyncing(false);
@@ -199,7 +270,7 @@ export const App: React.FC = () => {
   };
 
   const handleSyncLiveData = async () => {
-    await syncWithDDragon(settings.language);
+    await syncWithDDragon(settings.language, settings.metaRankTier);
   };
 
   // Render transparent floating Overlay route
@@ -220,43 +291,43 @@ export const App: React.FC = () => {
   const lang = settings.language;
 
   const navItems: Array<{ id: NavTab; label: string; icon: React.ReactNode; hidden?: boolean }> = [
-    { id: 'comps', label: t(lang, 'navComps'), icon: <Shield className="w-4 h-4" /> },
-    { id: 'items', label: t(lang, 'navItems'), icon: <Gem className="w-4 h-4" /> },
-    { id: 'champions', label: t(lang, 'navChampions'), icon: <Users className="w-4 h-4" /> },
+    { id: 'comps', label: t(lang, 'navComps'), icon: <Shield className="w-3.5 h-3.5" /> },
+    { id: 'items', label: lang === 'vi' ? 'Trang bị' : 'Items', icon: <Gem className="w-3.5 h-3.5" /> },
+    { id: 'champions', label: t(lang, 'navChampions'), icon: <Users className="w-3.5 h-3.5" /> },
     {
       id: 'augments',
       label: t(lang, 'navAugments'),
-      icon: <LayoutGrid className="w-4 h-4" />,
+      icon: <LayoutGrid className="w-3.5 h-3.5" />,
       hidden: !settings.augmentDataEnabled
     },
-    { id: 'builder', label: t(lang, 'navBuilder'), icon: <Hammer className="w-4 h-4" /> },
+    { id: 'builder', label: t(lang, 'navBuilder'), icon: <Hammer className="w-3.5 h-3.5" /> },
     {
       id: 'artifact-matcher',
-      label: t(lang, 'navArtifactMatcher'),
-      icon: <Sparkles className="w-4 h-4" />,
+      label: lang === 'vi' ? 'Cổ Vật' : 'Artifacts',
+      icon: <Sparkles className="w-3.5 h-3.5" />,
       hidden: !settings.artifactCompMatcher
     },
     {
       id: 'history',
-      label: t(lang, 'navHistory'),
-      icon: <History className="w-4 h-4" />,
+      label: lang === 'vi' ? 'Lịch sử' : 'History',
+      icon: <History className="w-3.5 h-3.5" />,
       hidden: !settings.matchHistoryEnabled
     },
-    { id: 'recorder', label: t(lang, 'navRecorder'), icon: <Video className="w-4 h-4" /> },
-    { id: 'settings', label: t(lang, 'navSettings'), icon: <Settings className="w-4 h-4" /> }
+    { id: 'recorder', label: t(lang, 'navRecorder'), icon: <Video className="w-3.5 h-3.5" /> },
+    { id: 'settings', label: t(lang, 'navSettings'), icon: <Settings className="w-3.5 h-3.5" /> }
   ];
 
   return (
     <div className="h-screen w-screen flex flex-col bg-canvas text-slate-100 overflow-hidden">
       {/* Top Navigation & Custom Frameless Window Titlebar */}
-      <header className="app-drag h-13 bg-panel border-b border-borderSubtle px-3 flex items-center justify-between gap-2 shrink-0">
-        {/* Brand + Main Tabs */}
-        <div className="flex items-center gap-1 overflow-x-auto no-scrollbar py-1.5">
-          <div className="flex items-center gap-2 pr-3 mr-1 border-r border-borderSubtle shrink-0">
+      <header className="app-drag h-12 bg-panel border-b border-borderSubtle px-2.5 flex items-center justify-between gap-2 shrink-0">
+        {/* Brand + Main Tabs (compact so all 9 tabs stay visible cleanly) */}
+        <div className="flex items-center gap-1 min-w-0 py-1">
+          <div className="flex items-center gap-2 pr-2.5 mr-0.5 border-r border-borderSubtle shrink-0">
             <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-rose-500 to-amber-500 flex items-center justify-center font-black text-xs text-white shadow shadow-rose-500/30">
               TS
             </div>
-            <div className="hidden xl:block">
+            <div className="hidden 2xl:block">
               <div className="text-xs font-extrabold leading-none text-white">{t(lang, 'appName')}</div>
               <div className="text-[9px] font-bold text-emerald-400 tracking-wider mt-0.5">
                 {t(lang, 'freeEdition')}
@@ -264,7 +335,7 @@ export const App: React.FC = () => {
             </div>
           </div>
 
-          <nav className="app-no-drag flex items-center gap-0.5">
+          <nav className="app-no-drag flex items-center gap-0.5 overflow-x-auto">
             {navItems
               .filter((n) => !n.hidden)
               .map((item) => {
@@ -273,7 +344,7 @@ export const App: React.FC = () => {
                   <button
                     key={item.id}
                     onClick={() => setActiveTab(item.id)}
-                    className={`relative px-2.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all whitespace-nowrap ${
+                    className={`relative px-2 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1 transition-all whitespace-nowrap ${
                       active
                         ? 'text-white bg-rose-500/15'
                         : 'text-slate-400 hover:text-slate-100 hover:bg-card'
@@ -282,7 +353,7 @@ export const App: React.FC = () => {
                     <span className={active ? 'text-rose-400' : ''}>{item.icon}</span>
                     <span>{item.label}</span>
                     {active && (
-                      <span className="absolute bottom-0 left-2 right-2 h-0.5 bg-rose-500 rounded-full" />
+                      <span className="absolute bottom-0 left-1.5 right-1.5 h-0.5 bg-rose-500 rounded-full" />
                     )}
                   </button>
                 );
@@ -291,40 +362,43 @@ export const App: React.FC = () => {
         </div>
 
         {/* Right Status Pills & Window Controls */}
-        <div className="app-no-drag flex items-center gap-2 shrink-0">
-          <span className="hidden xl:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-500/15 border border-amber-500/35 text-[11px] font-bold text-amber-300">
-            Mùa {dataset.setNumber} • {dataset.patch}
-          </span>
-
-          <span className="hidden 2xl:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-[11px] font-semibold text-emerald-300">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-            {t(lang, 'gpuAccel')}
-          </span>
-
+        <div className="app-no-drag flex items-center gap-1.5 shrink-0">
           <button
             onClick={handleSyncLiveData}
             disabled={syncing}
             title={
               lang === 'vi'
-                ? 'Tải ảnh tướng & dữ liệu mùa mới nhất từ CommunityDragon'
-                : 'Fetch latest champion icons & Set data from CommunityDragon'
+                ? `Đồng bộ trực tiếp MetaTFT — Mùa ${dataset.setNumber} Bản ${dataset.patch}`
+                : `Sync live MetaTFT — Set ${dataset.setNumber} Patch ${dataset.patch}`
             }
-            className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-card hover:bg-cardHover border border-borderSubtle text-[11px] font-semibold text-slate-300"
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-bold transition-all ${
+              dataset.source === 'metatft-live'
+                ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25'
+                : 'bg-amber-500/15 border-amber-500/35 text-amber-300 hover:bg-amber-500/25'
+            }`}
           >
-            <CloudDownload className={`w-3.5 h-3.5 text-sky-400 ${syncing ? 'animate-bounce' : ''}`} />
-            {syncing ? t(lang, 'syncing') : t(lang, 'syncData')}
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${
+                syncing
+                  ? 'bg-sky-400 animate-ping'
+                  : dataset.source === 'metatft-live'
+                  ? 'bg-emerald-400 animate-pulse'
+                  : 'bg-amber-400'
+              }`}
+            />
+            <span>{syncing ? '...' : `LIVE ${dataset.patch}`}</span>
           </button>
 
           <button
             onClick={() => bridge.toggleOverlay()}
-            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1.5 border transition-all ${
+            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1 border transition-all ${
               overlayVisible
                 ? 'bg-rose-500 text-white border-rose-400 shadow-sm shadow-rose-500/40'
                 : 'bg-card hover:bg-rose-500/20 text-slate-200 border-borderSubtle hover:border-rose-500/50'
             }`}
           >
             <Layers className="w-3.5 h-3.5" />
-            {overlayVisible ? t(lang, 'hideOverlay') : t(lang, 'openOverlay')}
+            <span className="hidden sm:inline">{overlayVisible ? t(lang, 'hideOverlay') : 'Overlay'}</span>
           </button>
 
           <div
@@ -429,6 +503,19 @@ export const App: React.FC = () => {
             champions={dataset.champions}
             items={dataset.items}
             traits={dataset.traits}
+            datasetMeta={{
+              source: dataset.source,
+              setNumber: dataset.setNumber,
+              patch: dataset.patch,
+              ddragonVersion: dataset.ddragonVersion,
+              metaUpdatedAt: dataset.metaUpdatedAt,
+              gamesAnalyzed: dataset.gamesAnalyzed,
+              lastUpdated: dataset.lastUpdated
+            }}
+            rankTier={settings.metaRankTier}
+            syncing={syncing}
+            autoSyncEnabled={settings.autoSyncMeta}
+            syncIntervalMin={settings.metaSyncIntervalMin}
             pinnedCompId={pinnedComp?.id ?? null}
             lang={lang}
             onPinComp={handlePinComp}
@@ -439,6 +526,11 @@ export const App: React.FC = () => {
             onDeleteCustomComp={async (id) => {
               const updated = await bridge.deleteCustomComp(id);
               setCustomComps(updated);
+            }}
+            onSyncNow={handleSyncLiveData}
+            onChangeRankTier={async (tier) => {
+              await handleUpdateSettings({ metaRankTier: tier });
+              await syncWithDDragon(settings.language, tier);
             }}
           />
         )}

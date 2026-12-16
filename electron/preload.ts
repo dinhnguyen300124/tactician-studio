@@ -40,8 +40,8 @@ export interface TacticianBridge {
   setPinnedComp: (comp: TeamComp | null) => Promise<void>;
   updateTrackedUnits: (tracked: Record<string, TrackedUnitState>, playerLevel: number) => Promise<void>;
 
-  // Live CommunityDragon Sync
-  syncLiveData: (lang: Language) => Promise<Partial<LiveDataState> | null>;
+  // Live MetaTFT + Data Dragon Sync
+  syncLiveData: (lang: Language, rankTier?: 'diamond_plus' | 'all') => Promise<Partial<LiveDataState> | null>;
 
   // LCU API
   getLcuStatus: () => Promise<LcuStatus>;
@@ -96,7 +96,7 @@ const api: TacticianBridge = {
   setPinnedComp: (comp) => ipcRenderer.invoke('shared:setPinnedComp', comp),
   updateTrackedUnits: (tracked, playerLevel) => ipcRenderer.invoke('shared:updateTracked', tracked, playerLevel),
 
-  syncLiveData: (lang) => ipcRenderer.invoke('data:syncLive', lang),
+  syncLiveData: (lang, rankTier) => ipcRenderer.invoke('data:syncLive', lang, rankTier),
 
   getLcuStatus: () => ipcRenderer.invoke('lcu:getStatus'),
   getLcuMatchHistory: () => ipcRenderer.invoke('lcu:getMatchHistory'),

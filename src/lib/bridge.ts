@@ -34,7 +34,7 @@ export interface TacticianApi {
   }>;
   setPinnedComp: (comp: TeamComp | null) => Promise<void>;
   updateTrackedUnits: (tracked: Record<string, TrackedUnitState>, playerLevel: number) => Promise<void>;
-  syncLiveData: (lang: Language) => Promise<Partial<LiveDataState> | null>;
+  syncLiveData: (lang: Language, rankTier?: 'diamond_plus' | 'all') => Promise<Partial<LiveDataState> | null>;
   getLcuStatus: () => Promise<LcuStatus>;
   getLcuMatchHistory: () => Promise<{ matches: LcuMatchRecord[]; error?: string }>;
   getUpdateState: () => Promise<UpdateState>;
@@ -137,7 +137,7 @@ const webFallback: TacticianApi = {
     const cur = await webFallback.getSharedState();
     localStorage.setItem(LS_SHARED, JSON.stringify({ ...cur, trackedUnits: tracked, playerLevel }));
   },
-  syncLiveData: async () => null,
+  syncLiveData: async (_lang, _rankTier) => null,
   getLcuStatus: async () => ({ connected: false, autoAcceptCount: 0 }),
   getLcuMatchHistory: async () => ({ matches: [], error: 'BROWSER_MODE' }),
   getUpdateState: async () => ({

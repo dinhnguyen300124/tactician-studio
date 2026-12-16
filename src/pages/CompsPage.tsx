@@ -1,21 +1,31 @@
 import React, { useMemo, useState } from 'react';
-import { ChevronDown, ChevronUp, Hammer, Pin, Search, Sparkles, Trash2 } from 'lucide-react';
+import { ChevronDown, ChevronUp, Hammer, Pin, Radio, RefreshCw, Search, Sparkles, Trash2 } from 'lucide-react';
 import { ChampionAvatar, ItemMiniIcon } from '../components/ChampionAvatar';
 import { HexBoard } from '../components/HexBoard';
 import { TIER_STYLES } from '../data/tftRules';
 import { t } from '../i18n/translations';
-import type { Language, TeamComp, TftChampion, TftItem, TftTrait, Tier } from '../types/tft';
+import type { Language, LiveDataState, TeamComp, TftChampion, TftItem, TftTrait, Tier } from '../types/tft';
 
 interface CompsPageProps {
   comps: TeamComp[];
   champions: TftChampion[];
   items: TftItem[];
   traits: TftTrait[];
+  datasetMeta: Pick<
+    LiveDataState,
+    'source' | 'setNumber' | 'patch' | 'ddragonVersion' | 'metaUpdatedAt' | 'gamesAnalyzed' | 'lastUpdated'
+  >;
+  rankTier: 'diamond_plus' | 'all';
+  syncing: boolean;
+  autoSyncEnabled: boolean;
+  syncIntervalMin: number;
   pinnedCompId: string | null;
   lang: Language;
   onPinComp: (comp: TeamComp) => void;
   onOpenInBuilder: (comp: TeamComp) => void;
   onDeleteCustomComp: (id: string) => void;
+  onSyncNow: () => void;
+  onChangeRankTier: (tier: 'diamond_plus' | 'all') => void;
 }
 
 export const CompsPage: React.FC<CompsPageProps> = ({
@@ -23,14 +33,22 @@ export const CompsPage: React.FC<CompsPageProps> = ({
   champions,
   items,
   traits,
+  datasetMeta,
+  rankTier,
+  syncing,
+  autoSyncEnabled,
+  syncIntervalMin,
   pinnedCompId,
   lang,
   onPinComp,
   onOpenInBuilder,
-  onDeleteCustomComp
+  onDeleteCustomComp,
+  onSyncNow,
+  onChangeRankTier
 }) => {
   const [search, setSearch] = useState('');
   const [tierFilter, setTierFilter] = useState<'ALL' | Tier | 'CUSTOM'>('ALL');
+  const [sortBy, setSortBy] = useState<'avg' | 'top4' | 'win' | 'pick'>('avg');
   const [expandedId, setExpandedId] = useState<string | null>(comps[0]?.id ?? null);
 
   const champMap = useMemo(() => new Map(champions.map((c) => [c.id, c])), [champions]);
@@ -39,7 +57,7 @@ export const CompsPage: React.FC<CompsPageProps> = ({
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return comps.filter((c) => {
+    const list = comps.filter((c) => {
       if (tierFilter === 'CUSTOM' && !c.isCustom) return false;
       if (tierFilter !== 'ALL' && tierFilter !== 'CUSTOM' && c.tier !== tierFilter) return false;
       if (!q) return true;
@@ -48,7 +66,22 @@ export const CompsPage: React.FC<CompsPageProps> = ({
       const inPlay = c.playstyle.toLowerCase().includes(q);
       return inName || inUnit || inPlay;
     });
-  }, [comps, search, tierFilter, champMap]);
+
+    return [...list].sort((a, b) => {
+      if (a.isCustom && !b.isCustom) return -1;
+      if (!a.isCustom && b.isCustom) return 1;
+      if (sortBy === 'top4') return b.top4Rate - a.top4Rate;
+      if (sortBy === 'win') return b.winRate - a.winRate;
+      if (sortBy === 'pick') return b.pickRate - a.pickRate;
+      return a.avgPlace - b.avgPlace;
+    });
+  }, [comps, search, tierFilter, sortBy, champMap]);
+
+  const isLiveMeta = datasetMeta.source === 'metatft-live';
+  const lastSyncTimeStr = new Date(datasetMeta.metaUpdatedAt || datasetMeta.lastUpdated).toLocaleTimeString([], {
+    hour: '2-digit',
+    minute: '2-digit'
+  });
 
   const computeCompTraits = (comp: TeamComp) => {
     const counts = new Map<string, number>();
@@ -70,6 +103,107 @@ export const CompsPage: React.FC<CompsPageProps> = ({
 
   return (
     <div className="space-y-4">
+      {/* Live MetaTFT Patch Status Banner */}
+      <div className="bg-gradient-to-r from-panel via-card to-panel border border-amber-500/35 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4 shadow-lg shadow-black/20">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/20 border border-amber-400/50 text-amber-300 font-black text-sm tracking-tight">
+              MÙA {datasetMeta.setNumber} • META {datasetMeta.patch}
+            </span>
+
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold border ${
+                isLiveMeta
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                  : 'bg-sky-500/15 border-sky-500/40 text-sky-300'
+              }`}
+            >
+              <Radio className={`w-3.5 h-3.5 ${isLiveMeta ? 'animate-pulse text-emerald-400' : ''}`} />
+              {isLiveMeta
+                ? lang === 'vi'
+                  ? 'ĐỒNG BỘ TRỰC TIẾP METATFT'
+                  : 'METATFT REAL-TIME SYNC'
+                : lang === 'vi'
+                ? 'DỮ LIỆU MÙA 19 (CHỜ ĐỒNG BỘ)'
+                : 'SET 19 BUILT-IN (SYNCING)'}
+            </span>
+
+            {autoSyncEnabled && (
+              <span className="text-[11px] text-slate-400">
+                • {lang === 'vi' ? `Tự cập nhật mỗi ${syncIntervalMin} phút` : `Auto-refresh every ${syncIntervalMin}m`}
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 text-xs text-slate-300">
+            <span>
+              {lang === 'vi' ? 'Cập nhật lúc:' : 'Updated:'}{' '}
+              <strong className="text-white">{lastSyncTimeStr}</strong>
+            </span>
+            <span>•</span>
+            <span>
+              <strong className="text-amber-300">{comps.length}</strong>{' '}
+              {lang === 'vi' ? 'đội hình đang xếp hạng' : 'ranked comps'}
+            </span>
+            {datasetMeta.gamesAnalyzed && datasetMeta.gamesAnalyzed > 0 ? (
+              <>
+                <span>•</span>
+                <span>
+                  {lang === 'vi' ? 'Phân tích:' : 'Analyzed:'}{' '}
+                  <strong className="text-emerald-300">
+                    {datasetMeta.gamesAnalyzed.toLocaleString()}
+                  </strong>{' '}
+                  {lang === 'vi' ? 'trận xếp hạng' : 'ranked games'}
+                </span>
+              </>
+            ) : null}
+            {datasetMeta.ddragonVersion && (
+              <>
+                <span>•</span>
+                <span className="text-slate-400">Riot CDN {datasetMeta.ddragonVersion}</span>
+              </>
+            )}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={rankTier}
+            onChange={(e) => onChangeRankTier(e.target.value as 'diamond_plus' | 'all')}
+            className="bg-canvas border border-borderSubtle rounded-lg px-2.5 py-1.5 text-xs font-semibold text-slate-200 focus:outline-none focus:border-rose-500"
+          >
+            <option value="diamond_plus">{lang === 'vi' ? 'Bậc: Kim Cương+' : 'Rank: Diamond+'}</option>
+            <option value="all">{lang === 'vi' ? 'Bậc: Tất cả xếp hạng' : 'Rank: All Ranks'}</option>
+          </select>
+
+          <select
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value as 'avg' | 'top4' | 'win' | 'pick')}
+            className="bg-canvas border border-borderSubtle rounded-lg px-2.5 py-1.5 text-xs font-semibold text-slate-200 focus:outline-none focus:border-rose-500"
+          >
+            <option value="avg">{lang === 'vi' ? 'Sắp xếp: Hạng TB' : 'Sort: Avg Place'}</option>
+            <option value="top4">{lang === 'vi' ? 'Sắp xếp: Tỉ lệ Top 4' : 'Sort: Top 4 Rate'}</option>
+            <option value="win">{lang === 'vi' ? 'Sắp xếp: Tỉ lệ Thắng' : 'Sort: Win Rate'}</option>
+            <option value="pick">{lang === 'vi' ? 'Sắp xếp: Tỉ lệ Chọn' : 'Sort: Pick Rate'}</option>
+          </select>
+
+          <button
+            onClick={onSyncNow}
+            disabled={syncing}
+            className="px-3.5 py-1.5 rounded-lg bg-rose-500 hover:bg-rose-600 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-50 transition-all shadow-sm shadow-rose-500/30"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+            {syncing
+              ? lang === 'vi'
+                ? 'Đang đồng bộ...'
+                : 'Syncing...'
+              : lang === 'vi'
+              ? 'Cập nhật MetaTFT ngay'
+              : 'Sync MetaTFT Now'}
+          </button>
+        </div>
+      </div>
+
       {/* Filter Bar */}
       <div className="flex flex-wrap items-center gap-3 bg-panel border border-borderSubtle rounded-xl p-3">
         <div className="relative flex-1 min-w-[240px]">
@@ -185,7 +319,7 @@ export const CompsPage: React.FC<CompsPageProps> = ({
 
                 {/* Stats & Quick Actions */}
                 <div className="flex items-center gap-4 ml-auto">
-                  <div className="grid grid-cols-3 gap-3 text-center text-xs">
+                  <div className="grid grid-cols-4 gap-2.5 text-center text-xs">
                     <div>
                       <div className="text-slate-400 text-[10px]">{t(lang, 'avgPlace')}</div>
                       <div className="font-bold text-amber-300">{comp.avgPlace.toFixed(2)}</div>
@@ -197,6 +331,10 @@ export const CompsPage: React.FC<CompsPageProps> = ({
                     <div>
                       <div className="text-slate-400 text-[10px]">{t(lang, 'winRate')}</div>
                       <div className="font-bold text-rose-400">{comp.winRate.toFixed(1)}%</div>
+                    </div>
+                    <div>
+                      <div className="text-slate-400 text-[10px]">{lang === 'vi' ? 'Chọn' : 'Pick'}</div>
+                      <div className="font-bold text-sky-300">{comp.pickRate.toFixed(2)}</div>
                     </div>
                   </div>
 
