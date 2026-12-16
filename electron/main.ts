@@ -117,14 +117,28 @@ function broadcast(channel: string, ...args: unknown[]): void {
 
 const lcuMonitor = new LcuMonitor((status) => {
   broadcast('event:lcuStatusChanged', status);
-  // Automatically show Overlay when entering an active TFT match!
+  // Automatically reset previous match's pool counts & show Overlay when a brand-new TFT match starts!
   if (
-    store.settings.overlayWindowMode &&
     status.connected &&
     status.phase === 'InProgress' &&
     lastLcuPhase !== 'InProgress'
   ) {
-    toggleOverlayWindow(true);
+    const resetTracked: Record<string, TrackedUnitState> = {};
+    for (const [id, st] of Object.entries(store.trackedUnits)) {
+      resetTracked[id] = { ...st, owned: 0, opponents: 0, opponentNear3Star: false };
+    }
+    store.trackedUnits = resetTracked;
+    store.playerLevel = 3;
+    saveStore();
+    broadcast('event:sharedStateChanged', {
+      pinnedCompId: store.pinnedCompId,
+      pinnedComp: store.pinnedComp,
+      trackedUnits: store.trackedUnits,
+      playerLevel: store.playerLevel
+    });
+    if (store.settings.overlayWindowMode) {
+      toggleOverlayWindow(true);
+    }
   }
   lastLcuPhase = status.phase;
 });
@@ -321,16 +335,16 @@ function sampleFrameSignature(
   height: number,
   excludeRect: NormRect | null
 ): Uint8Array {
-  // Sample 10x8 grid across the Augment/Anvil + Shop zones (excluding our own Overlay)
+  // Sample 10x8 grid across Stage + Augment/Anvil + Level + Shop zones (excluding our own Overlay)
   const cols = 10;
   const rows = 8;
   const out = new Uint8Array(cols * rows * 3);
   let k = 0;
   for (let r = 0; r < rows; r++) {
-    const yRatio = 0.2 + (r / (rows - 1)) * 0.76; // 0.20..0.96
+    const yRatio = 0.04 + (r / (rows - 1)) * 0.92; // 0.04..0.96
     const py = Math.min(height - 1, Math.max(0, Math.floor(yRatio * height)));
     for (let c = 0; c < cols; c++) {
-      const xRatio = 0.16 + (c / (cols - 1)) * 0.68; // 0.16..0.84
+      const xRatio = 0.1 + (c / (cols - 1)) * 0.75; // 0.10..0.85
       if (isInsideRect(xRatio, yRatio, excludeRect)) {
         out[k++] = 0;
         out[k++] = 0;

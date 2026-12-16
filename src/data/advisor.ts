@@ -45,6 +45,14 @@ export interface ShopMatchHit {
   inPinnedComp: boolean;
   marked3Star: boolean;
   xRatio: number;
+  slotIndex: number; // 0..4 left-to-right TFT shop card slot
+}
+
+export interface HudTelemetry {
+  detectedLevel?: number; // 3..10 read from "Cấp X" / "Lvl X"
+  stageText?: string;     // e.g. "3-2"
+  stageMajor?: number;    // 1..7
+  stageMinor?: number;    // 1..7
 }
 
 export function normalizeVi(text: string): string {
@@ -314,6 +322,106 @@ function xRatioToSlot(xRatio: number): 'left' | 'center' | 'right' {
   return 'center';
 }
 
+function xRatioToShopSlot(xRatio: number): number {
+  if (xRatio < 0.33) return 0;
+  if (xRatio < 0.44) return 1;
+  if (xRatio < 0.55) return 2;
+  if (xRatio < 0.66) return 3;
+  return 4;
+}
+
+export function extractHudTelemetry(lines: OcrLineBox[]): HudTelemetry {
+  let detectedLevel: number | undefined;
+  let stageText: string | undefined;
+  let stageMajor: number | undefined;
+  let stageMinor: number | undefined;
+
+  for (const line of lines) {
+    const norm = normalizeVi(line.text);
+    if (!norm) continue;
+
+    // 1. Player Level in bottom-left TFT HUD ("Cấp 7", "Cap 7", "Lvl. 7", "Lv 7")
+    if (detectedLevel === undefined && line.yRatio >= 0.76 && line.yRatio <= 0.96 && line.xRatio <= 0.32) {
+      const lvMatch = norm.match(/\b(?:cap do|cap|lvl|lv|level)\s*(10|[3-9])\b/);
+      if (lvMatch) {
+        const parsed = Number(lvMatch[1]);
+        if (parsed >= 3 && parsed <= 10) {
+          detectedLevel = parsed;
+        }
+      }
+    }
+
+    // 2. Stage number in top-center TFT HUD ("2-1", "3-2", "4-2", "5-1")
+    if (stageText === undefined && line.yRatio <= 0.14 && line.xRatio >= 0.28 && line.xRatio <= 0.72) {
+      const stMatch = line.text.match(/\b([1-7])\s*[-–]\s*([1-7])\b/);
+      if (stMatch) {
+        stageMajor = Number(stMatch[1]);
+        stageMinor = Number(stMatch[2]);
+        stageText = `${stageMajor}-${stageMinor}`;
+      }
+    }
+  }
+
+  return { detectedLevel, stageText, stageMajor, stageMinor };
+}
+
+export interface ShopDiffEvent {
+  purchased: Array<{ slotIndex: number; championId: string }>;
+  reappeared: Array<{ slotIndex: number; championId: string }>;
+}
+
+/**
+ * Compares two consecutive 5-slot Shop OCR snapshots to infer purchases safely without RAM reading:
+ * - If >=2 other slots remained identical AND zero brand-new champions appeared, any vanished slot was bought!
+ * - If a previously vanished slot reappears while other slots are still unchanged (brief mouse occlusion), revert it.
+ */
+export function detectShopPurchaseDiff(
+  prevSlots: Map<number, string>,
+  currSlots: Map<number, string>,
+  recentVanished: Map<number, string>
+): ShopDiffEvent {
+  const purchased: Array<{ slotIndex: number; championId: string }> = [];
+  const reappeared: Array<{ slotIndex: number; championId: string }> = [];
+
+  if (prevSlots.size < 2 || currSlots.size === 0) {
+    return { purchased, reappeared };
+  }
+
+  let anchored = 0;
+  let brandNew = 0;
+
+  for (const [slot, currId] of currSlots.entries()) {
+    const prevId = prevSlots.get(slot);
+    if (prevId && prevId === currId) {
+      anchored++;
+    } else if (prevId && prevId !== currId) {
+      brandNew++;
+    } else if (!prevId) {
+      // Slot was empty in prev frame: check if it was a brief OCR occlusion of a recently vanished card
+      if (recentVanished.get(slot) === currId) {
+        reappeared.push({ slotIndex: slot, championId: currId });
+      } else {
+        brandNew++;
+      }
+    }
+  }
+
+  // Only confirm purchases if the shop was NOT rerolled (zero brand-new cards) and >=2 anchor cards stayed put
+  if (brandNew === 0 && anchored >= 2) {
+    for (const [slot, prevId] of prevSlots.entries()) {
+      if (!currSlots.has(slot)) {
+        purchased.push({ slotIndex: slot, championId: prevId });
+      }
+    }
+  }
+
+  // Only revert occlusion if the shop itself didn't reroll
+  return {
+    purchased: purchased.length <= 3 ? purchased : [],
+    reappeared: brandNew === 0 && anchored >= 1 ? reappeared : []
+  };
+}
+
 export function matchOcrLinesToGameElements(params: {
   lines: OcrLineBox[];
   mode: 'auto' | 'augment' | 'item' | 'shop';
@@ -330,8 +438,10 @@ export function matchOcrLinesToGameElements(params: {
   detectedKind: 'augment' | 'item' | 'shop' | 'none';
   options: AdvisorOption[];
   shopHits: ShopMatchHit[];
+  telemetry: HudTelemetry;
 } {
   const { lines, mode, isAutoWatch, augments, items, champions, pinnedComp, marked3StarIds, comps, traits, lang } = params;
+  const telemetry = extractHudTelemetry(lines);
 
   // Center modal region excludes left trait bar (x < 0.13) and right player list (x > 0.87)
   const centerLines = lines.filter(
@@ -378,20 +488,24 @@ export function matchOcrLinesToGameElements(params: {
         bestChamp = ch;
       }
     }
-    if (bestChamp && !seenShop.has(`${bestChamp.id}_${Math.round(line.xRatio * 10)}`)) {
-      seenShop.add(`${bestChamp.id}_${Math.round(line.xRatio * 10)}`);
-      shopHits.push({
-        champion: bestChamp,
-        inPinnedComp: pinnedUnitIds.has(bestChamp.id),
-        marked3Star: marked3StarIds.has(bestChamp.id),
-        xRatio: line.xRatio
-      });
+    if (bestChamp) {
+      const slotIndex = xRatioToShopSlot(line.xRatio);
+      if (!seenShop.has(`slot_${slotIndex}`)) {
+        seenShop.add(`slot_${slotIndex}`);
+        shopHits.push({
+          champion: bestChamp,
+          inPinnedComp: pinnedUnitIds.has(bestChamp.id),
+          marked3Star: marked3StarIds.has(bestChamp.id),
+          xRatio: line.xRatio,
+          slotIndex
+        });
+      }
     }
   }
-  shopHits.sort((a, b) => a.xRatio - b.xRatio);
+  shopHits.sort((a, b) => a.slotIndex - b.slotIndex || a.xRatio - b.xRatio);
 
   if (mode === 'shop') {
-    return { detectedKind: 'shop', options: [], shopHits };
+    return { detectedKind: 'shop', options: [], shopHits, telemetry };
   }
 
   // 2. Match Augments in center region
@@ -483,7 +597,7 @@ export function matchOcrLinesToGameElements(params: {
         slotPosition: xRatioToSlot(h.xRatio)
       }));
     markBestPick(picked);
-    return { detectedKind: 'item', options: picked, shopHits };
+    return { detectedKind: 'item', options: picked, shopHits, telemetry };
   }
 
   if (effAugHits.length > 0) {
@@ -503,10 +617,10 @@ export function matchOcrLinesToGameElements(params: {
         slotPosition: xRatioToSlot(h.xRatio)
       }));
     markBestPick(picked);
-    return { detectedKind: 'augment', options: picked, shopHits };
+    return { detectedKind: 'augment', options: picked, shopHits, telemetry };
   }
 
-  return { detectedKind: shopHits.length > 0 ? 'shop' : 'none', options: [], shopHits };
+  return { detectedKind: shopHits.length > 0 ? 'shop' : 'none', options: [], shopHits, telemetry };
 }
 
 export function markBestPick(options: AdvisorOption[]): void {

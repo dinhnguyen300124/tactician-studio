@@ -9,6 +9,7 @@ import {
   Minus,
   Pin,
   Plus,
+  RotateCcw,
   ScanSearch,
   Search,
   Sparkles,
@@ -22,6 +23,7 @@ import { HexBoard } from '../components/HexBoard';
 import { buildStageTransition } from '../data/boardStages';
 import type { BoardStage } from '../data/boardStages';
 import {
+  detectShopPurchaseDiff,
   evaluateAdvisorOption,
   markBestPick,
   matchOcrLinesToGameElements,
@@ -108,11 +110,17 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   const [autoDetectedOptions, setAutoDetectedOptions] = useState<AdvisorOption[]>([]);
   const [autoDismissedKey, setAutoDismissedKey] = useState<string>('');
   const [lastAutoMs, setLastAutoMs] = useState<number>(0);
+  const [detectedStage, setDetectedStage] = useState<string>('');
+  const [autoBuyToast, setAutoBuyToast] = useState<string>('');
   const [shopHits, setShopHits] = useState<ShopMatchHit[]>([]);
   const [manualQuery, setManualQuery] = useState('');
   const autoMissCountRef = useRef<number>(0);
   const shopMissCountRef = useRef<number>(0);
   const lastAutoKeyRef = useRef<string>('');
+  const prevShopSlotsRef = useRef<Map<number, string>>(new Map());
+  const recentVanishedShopRef = useRef<Map<number, string>>(new Map());
+  const lastAutoStageBucketRef = useRef<BoardStage | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
   const champMap = useMemo(() => new Map(champions.map((c) => [c.id, c])), [champions]);
   const itemMap = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);
@@ -161,14 +169,112 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     if (isAuto) {
       setLastAutoMs(res.durationMs);
 
+      // 1. Auto-detect Player Level ("Cấp X" / "Lvl X") & Stage ("2-1", "3-2", "4-2") from HUD
+      let nextLevel = playerLevel;
+      let nextTracked = trackedUnits;
+      let sharedDirty = false;
+
+      if (matched.telemetry.detectedLevel && matched.telemetry.detectedLevel !== playerLevel) {
+        nextLevel = matched.telemetry.detectedLevel;
+        sharedDirty = true;
+      }
+
+      if (matched.telemetry.stageText && matched.telemetry.stageMajor) {
+        setDetectedStage(matched.telemetry.stageText);
+        const major = matched.telemetry.stageMajor;
+        const minor = matched.telemetry.stageMinor || 1;
+        const targetStage: BoardStage =
+          major <= 2 ? 'early' : major === 3 || (major === 4 && minor <= 1) ? 'mid' : 'late';
+        if (lastAutoStageBucketRef.current !== targetStage) {
+          lastAutoStageBucketRef.current = targetStage;
+          setBoardStage(targetStage);
+        }
+      }
+
+      // 2. Auto-detect Shop cards & automatically increment "Của bạn" when user buys a tracked/comp champion!
       if (matched.shopHits.length > 0) {
         shopMissCountRef.current = 0;
         setShopHits(matched.shopHits);
+
+        const currSlots = new Map<number, string>();
+        for (const h of matched.shopHits) {
+          currSlots.set(h.slotIndex, h.champion.id);
+        }
+
+        const diff = detectShopPurchaseDiff(
+          prevShopSlotsRef.current,
+          currSlots,
+          recentVanishedShopRef.current
+        );
+
+        const relevantIds = new Set<string>([
+          ...Object.keys(trackedUnits),
+          ...(pinnedComp?.units.map((u) => u.championId) || [])
+        ]);
+
+        const boughtNames: string[] = [];
+        if (diff.purchased.length > 0 || diff.reappeared.length > 0) {
+          const updatedMap: Record<string, TrackedUnitState> = { ...nextTracked };
+          let mapChanged = false;
+
+          for (const p of diff.purchased) {
+            if (!relevantIds.has(p.championId)) continue;
+            const cur = updatedMap[p.championId] || {
+              championId: p.championId,
+              owned: 0,
+              opponents: 0,
+              marked3Star: Boolean(pinnedComp?.units.find((u) => u.championId === p.championId && u.stars === 3)),
+              opponentNear3Star: false
+            };
+            if (cur.owned < 9) {
+              updatedMap[p.championId] = { ...cur, owned: cur.owned + 1 };
+              mapChanged = true;
+              const nm = champMap.get(p.championId)?.name;
+              if (nm) boughtNames.push(nm);
+            }
+          }
+
+          for (const r of diff.reappeared) {
+            const cur = updatedMap[r.championId];
+            if (cur && cur.owned > 0) {
+              updatedMap[r.championId] = { ...cur, owned: Math.max(0, cur.owned - 1) };
+              mapChanged = true;
+            }
+          }
+
+          if (mapChanged) {
+            nextTracked = updatedMap;
+            sharedDirty = true;
+          }
+        }
+
+        if (boughtNames.length > 0) {
+          setAutoBuyToast(
+            lang === 'vi'
+              ? `⚡ Tự đếm +1 mua Shop: ${boughtNames.join(', ')}`
+              : `⚡ Auto +1 bought: ${boughtNames.join(', ')}`
+          );
+          if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+          toastTimerRef.current = window.setTimeout(() => setAutoBuyToast(''), 3500);
+        }
+
+        const nextVanished = new Map<number, string>();
+        for (const p of diff.purchased) {
+          nextVanished.set(p.slotIndex, p.championId);
+        }
+        recentVanishedShopRef.current = nextVanished;
+        prevShopSlotsRef.current = currSlots;
       } else {
         shopMissCountRef.current += 1;
         if (shopMissCountRef.current >= 2) {
           setShopHits([]);
+          prevShopSlotsRef.current = new Map();
+          recentVanishedShopRef.current = new Map();
         }
+      }
+
+      if (sharedDirty) {
+        onUpdateTracked(nextTracked, nextLevel);
       }
 
       if (matched.options.length > 0) {
@@ -471,7 +577,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
               : 'Tactician Overlay'}
           </span>
           <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[9px] font-bold shrink-0">
-            {patch}
+            {detectedStage ? `${detectedStage} • ${patch}` : patch}
           </span>
         </div>
 
@@ -1081,6 +1187,44 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
 
         {tab === 'pool' && settings.poolTracker && (
           <div className="space-y-2.5">
+            {/* Auto-Watch Pool Telemetry Info */}
+            <div className="bg-emerald-950/35 border border-emerald-500/35 rounded-xl px-2.5 py-2 text-[10px] text-emerald-200/90 leading-snug space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-emerald-300 flex items-center gap-1">
+                  <Zap className="w-3 h-3 text-amber-300" />
+                  {settings.autoWatchScreen
+                    ? lang === 'vi'
+                      ? 'Tự cập nhật Lv & tự đếm thẻ bạn mua từ Shop'
+                      : 'Auto-Level & Auto Shop-Buy counter ON'
+                    : lang === 'vi'
+                    ? 'Bật AUTO (góc trên) để tự nhận Lv & mua Shop'
+                    : 'Enable AUTO above for Auto-Level & Shop-Buy'}
+                </span>
+                <button
+                  onClick={() => {
+                    const resetMap: Record<string, TrackedUnitState> = {};
+                    for (const [id, st] of Object.entries(trackedUnits)) {
+                      resetMap[id] = { ...st, owned: 0, opponents: 0, opponentNear3Star: false };
+                    }
+                    onUpdateTracked(resetMap, playerLevel);
+                  }}
+                  title={lang === 'vi' ? 'Đặt lại tất cả số bản sao về 0 cho ván mới' : 'Reset all copy counts to 0'}
+                  className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-rose-500/30 border border-slate-700 text-[9px] font-bold text-slate-200 flex items-center gap-1 shrink-0"
+                >
+                  <RotateCcw className="w-2.5 h-2.5" />
+                  Reset 0
+                </button>
+              </div>
+              <div className="text-[9.5px] text-slate-300">
+                {lang === 'vi'
+                  ? 'Khi scout nhà đối thủ: bấm nhanh +2★ (+3 con) hoặc chuột trái +1 / chuột phải -1 vào số.'
+                  : 'When scouting opponents: 1-click +2★ (+3 copies), or left-click +1 / right-click -1 on counts.'}
+              </div>
+              {autoBuyToast && (
+                <div className="text-[10px] font-bold text-amber-300 pt-0.5">{autoBuyToast}</div>
+              )}
+            </div>
+
             <div className="flex items-center justify-between gap-2 bg-black/40 border border-slate-800 rounded-xl p-2">
               <div className="flex items-center gap-1.5 text-xs">
                 <span className="text-slate-400 font-semibold">Lv</span>
@@ -1178,8 +1322,11 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
 
                     <div className="flex items-center gap-2 shrink-0 text-[10px]">
                       <div className="flex flex-col items-center">
-                        <span className="text-slate-400">{t(lang, 'yourCopies')}</span>
-                        <div className="flex items-center gap-1 mt-0.5">
+                        <span className="text-slate-400 text-[9px]">
+                          {t(lang, 'yourCopies')}
+                          {settings.autoWatchScreen && <span className="text-emerald-400 ml-0.5">⚡</span>}
+                        </span>
+                        <div className="flex items-center gap-0.5 mt-0.5">
                           <button
                             onClick={() =>
                               mutateUnit(champ.id, (u) => ({ ...u, owned: Math.max(0, u.owned - 1) }))
@@ -1188,21 +1335,34 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                           >
                             <Minus className="w-2.5 h-2.5" />
                           </button>
-                          <span className="w-4 text-center font-bold text-emerald-300">{state.owned}</span>
                           <button
                             onClick={() =>
                               mutateUnit(champ.id, (u) => ({ ...u, owned: Math.min(9, u.owned + 1) }))
                             }
-                            className="w-4 h-4 rounded bg-slate-800 hover:bg-emerald-600 flex items-center justify-center"
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              mutateUnit(champ.id, (u) => ({ ...u, owned: Math.max(0, u.owned - 1) }));
+                            }}
+                            title={lang === 'vi' ? 'Chuột trái +1 • Chuột phải -1' : 'Left +1 • Right -1'}
+                            className="min-w-[20px] h-4 px-1 rounded bg-emerald-500/15 hover:bg-emerald-500/30 font-extrabold text-emerald-300 text-center"
                           >
-                            <Plus className="w-2.5 h-2.5" />
+                            {state.owned}
+                          </button>
+                          <button
+                            onClick={() =>
+                              mutateUnit(champ.id, (u) => ({ ...u, owned: Math.min(9, u.owned + 3) }))
+                            }
+                            title={lang === 'vi' ? 'Cộng nhanh 1 con 2★ (+3 bản sao)' : 'Quick add 2★ (+3)'}
+                            className="px-1 h-4 rounded bg-slate-800 hover:bg-emerald-600 text-[8.5px] font-bold text-amber-300 hover:text-white"
+                          >
+                            +2★
                           </button>
                         </div>
                       </div>
 
                       <div className="flex flex-col items-center">
-                        <span className="text-slate-400">{t(lang, 'opponentCopies')}</span>
-                        <div className="flex items-center gap-1 mt-0.5">
+                        <span className="text-slate-400 text-[9px]">{t(lang, 'opponentCopies')}</span>
+                        <div className="flex items-center gap-0.5 mt-0.5">
                           <button
                             onClick={() =>
                               mutateUnit(champ.id, (u) => ({ ...u, opponents: Math.max(0, u.opponents - 1) }))
@@ -1211,7 +1371,6 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                           >
                             <Minus className="w-2.5 h-2.5" />
                           </button>
-                          <span className="w-4 text-center font-bold text-rose-300">{state.opponents}</span>
                           <button
                             onClick={() =>
                               mutateUnit(champ.id, (u) => ({
@@ -1219,9 +1378,26 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                                 opponents: Math.min(odds.poolSize, u.opponents + 1)
                               }))
                             }
-                            className="w-4 h-4 rounded bg-slate-800 hover:bg-rose-600 flex items-center justify-center"
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              mutateUnit(champ.id, (u) => ({ ...u, opponents: Math.max(0, u.opponents - 1) }));
+                            }}
+                            title={lang === 'vi' ? 'Chuột trái +1 • Chuột phải -1' : 'Left +1 • Right -1'}
+                            className="min-w-[20px] h-4 px-1 rounded bg-rose-500/15 hover:bg-rose-500/30 font-extrabold text-rose-300 text-center"
                           >
-                            <Plus className="w-2.5 h-2.5" />
+                            {state.opponents}
+                          </button>
+                          <button
+                            onClick={() =>
+                              mutateUnit(champ.id, (u) => ({
+                                ...u,
+                                opponents: Math.min(odds.poolSize, u.opponents + 3)
+                              }))
+                            }
+                            title={lang === 'vi' ? 'Đối thủ có 2★ (+3 bản sao nhanh)' : 'Opponent has 2★ (+3)'}
+                            className="px-1 h-4 rounded bg-slate-800 hover:bg-rose-600 text-[8.5px] font-bold text-amber-300 hover:text-white"
+                          >
+                            +2★
                           </button>
                         </div>
                       </div>
