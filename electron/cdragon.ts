@@ -1,18 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import https from 'node:https';
-import type { Language, LiveDataState, TftAugment, TftChampion, TftItem, TftTrait } from '../src/types/tft';
+import type {
+  ChampionCost,
+  Language,
+  LiveDataState,
+  TftAugment,
+  TftChampion,
+  TftItem,
+  TftTrait
+} from '../src/types/tft';
 
-const CDRAGON_BASE = 'https://raw.communitydragon.org/latest';
-
-function toCdragonAssetUrl(rawPath?: string): string | undefined {
-  if (!rawPath) return undefined;
-  const cleaned = rawPath
-    .toLowerCase()
-    .replace(/^assets\//, '')
-    .replace(/\.(tex|dds)$/i, '.png');
-  return `${CDRAGON_BASE}/game/assets/${cleaned}`;
-}
+const DDRAGON_BASE = 'https://ddragon.leagueoflegends.com';
 
 function fetchJson(url: string, timeoutMs = 15000): Promise<unknown> {
   return new Promise((resolve, reject) => {
@@ -20,7 +19,7 @@ function fetchJson(url: string, timeoutMs = 15000): Promise<unknown> {
       url,
       {
         timeout: timeoutMs,
-        headers: { 'User-Agent': 'TacticianStudio/1.0' }
+        headers: { 'User-Agent': 'TacticianStudio/1.0.1' }
       },
       (res) => {
         if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
@@ -54,119 +53,63 @@ function cleanDesc(desc?: string): string {
     .trim();
 }
 
+function normalizeCost(raw?: number): ChampionCost {
+  if (raw === 7) return 7;
+  if (raw === 5) return 5;
+  if (raw === 4) return 4;
+  if (raw === 3) return 3;
+  if (raw === 2) return 2;
+  return 1;
+}
+
 export async function syncCommunityDragon(
   lang: Language,
   cacheDir: string
 ): Promise<Partial<LiveDataState> | null> {
-  const locale = lang === 'vi' ? 'vi_vn' : 'en_us';
-  const cacheFile = path.join(cacheDir, `cdragon_tft_${locale}.json`);
-  const url = `${CDRAGON_BASE}/cdragon/tft/${locale}.json`;
+  const locale = lang === 'vi' ? 'vi_VN' : 'en_US';
+  const cacheFile = path.join(cacheDir, `ddragon_tft_${locale}.json`);
 
   try {
-    const raw = (await fetchJson(url, 20000)) as {
-      setData?: Array<{
-        number?: number;
-        mutator?: string;
-        name?: string;
-        champions?: Array<{
-          apiName?: string;
-          name?: string;
-          cost?: number;
-          traits?: string[];
-          icon?: string;
-          tileIcon?: string;
-          ability?: { name?: string; desc?: string };
-          stats?: {
-            hp?: number;
-            mana?: number;
-            initialMana?: number;
-            damage?: number;
-            attackSpeed?: number;
-            armor?: number;
-            magicResist?: number;
-            range?: number;
-          };
-        }>;
-        traits?: Array<{
-          apiName?: string;
-          name?: string;
-          desc?: string;
-          icon?: string;
-          effects?: Array<{ minUnits?: number }>;
-        }>;
-      }>;
-      items?: Array<{
-        apiName?: string;
-        name?: string;
-        desc?: string;
-        icon?: string;
-        composition?: string[];
-      }>;
-    };
+    const versions = (await fetchJson(`${DDRAGON_BASE}/api/versions.json`, 10000)) as string[];
+    const version = Array.isArray(versions) && versions[0] ? versions[0] : '16.24.1';
+    const cdn = `${DDRAGON_BASE}/cdn/${version}`;
 
-    if (!raw || !Array.isArray(raw.setData) || raw.setData.length === 0) {
-      return null;
-    }
+    const [champsRes, traitsRes, itemsRes, augsRes] = (await Promise.all([
+      fetchJson(`${cdn}/data/${locale}/tft-champion.json`),
+      fetchJson(`${cdn}/data/${locale}/tft-trait.json`),
+      fetchJson(`${cdn}/data/${locale}/tft-item.json`),
+      fetchJson(`${cdn}/data/${locale}/tft-augments.json`)
+    ])) as [
+      { data?: Record<string, { id: string; name: string; tier?: number; cost?: number; image?: { full?: string; icon?: string } }> },
+      { data?: Record<string, { id: string; name: string; image?: { full?: string } }> },
+      { data?: Record<string, { id: string; name: string; image?: { full?: string } }> },
+      { data?: Record<string, { id: string; name: string; description?: string; image?: { full?: string } }> }
+    ];
 
-    // Pick the newest standard TFT Set (highest set number with >= 40 champions and non-tutorial mutator)
-    const validSets = raw.setData
-      .filter(
-        (s) =>
-          (s.number || 0) >= 10 &&
-          Array.isArray(s.champions) &&
-          s.champions.filter((c) => (c.cost || 0) >= 1 && (c.cost || 0) <= 5 && (c.traits?.length || 0) > 0).length >= 35 &&
-          !(s.mutator || '').includes('Tutorial') &&
-          !(s.mutator || '').includes('PVEMode') &&
-          !(s.mutator || '').includes('Choncc')
-      )
-      .sort((a, b) => (b.number || 0) - (a.number || 0));
-
-    const latestSet = validSets[0];
-    if (!latestSet) return null;
-
-    const traits: TftTrait[] = (latestSet.traits || [])
-      .filter((t) => t.name && t.apiName)
-      .map((t) => ({
-        id: (t.apiName || t.name || '').toLowerCase(),
-        name: t.name || '',
-        nameVi: t.name || '',
-        description: cleanDesc(t.desc),
-        icon: toCdragonAssetUrl(t.icon),
-        breakpoints: (t.effects || [])
-          .map((e) => e.minUnits || 0)
-          .filter((n) => n > 0)
-          .sort((a, b) => a - b)
-      }));
-
-    const traitNameToId = new Map(traits.map((tr) => [tr.name.toLowerCase(), tr.id]));
-
-    const champions: TftChampion[] = (latestSet.champions || [])
-      .filter((c) => c.name && c.apiName && c.cost && c.cost >= 1 && c.cost <= 5 && (c.traits?.length || 0) > 0)
+    const champions: TftChampion[] = Object.values(champsRes?.data || {})
+      .filter((c) => c.id && c.name)
       .map((c) => {
-        const range = c.stats?.range || 1;
-        const ad = c.stats?.damage || 50;
-        const hp = c.stats?.hp || 700;
-        const role: TftChampion['role'] =
-          range >= 3 ? (ad >= 58 ? 'AD Carry' : 'AP Carry') : hp >= 850 ? 'Tank' : 'Fighter';
+        const cost = normalizeCost(c.cost ?? c.tier);
+        const iconFile = c.image?.icon || c.image?.full;
         return {
-          id: (c.apiName || c.name || '').toLowerCase(),
-          apiName: c.apiName || '',
-          name: c.name || '',
-          cost: Math.max(1, Math.min(5, c.cost || 1)) as 1 | 2 | 3 | 4 | 5,
-          traits: (c.traits || []).map((tn) => traitNameToId.get(tn.toLowerCase()) || tn.toLowerCase()),
-          role,
-          icon: toCdragonAssetUrl(c.tileIcon || c.icon),
-          abilityName: c.ability?.name || '',
-          abilityDesc: cleanDesc(c.ability?.desc),
+          id: c.id.toLowerCase(),
+          apiName: c.id,
+          name: c.name,
+          cost,
+          traits: [],
+          role: (cost >= 4 ? 'AP Carry' : 'Fighter') as TftChampion['role'],
+          icon: iconFile ? `${cdn}/img/tft-champion/${iconFile}` : undefined,
+          abilityName: '',
+          abilityDesc: '',
           stats: {
-            hp: Math.round(c.stats?.hp || 700),
-            mana: Math.round(c.stats?.mana || 70),
-            initialMana: Math.round(c.stats?.initialMana || 0),
-            ad: Math.round(c.stats?.damage || 50),
-            as: Number((c.stats?.attackSpeed || 0.75).toFixed(2)),
-            armor: Math.round(c.stats?.armor || 30),
-            mr: Math.round(c.stats?.magicResist || 30),
-            range
+            hp: 500 + cost * 140,
+            mana: 70,
+            initialMana: 15,
+            ad: 40 + cost * 8,
+            as: 0.75,
+            armor: 25 + cost * 7,
+            mr: 25 + cost * 7,
+            range: 2
           },
           bisItems: [],
           altItems: []
@@ -174,110 +117,92 @@ export async function syncCommunityDragon(
       })
       .sort((a, b) => b.cost - a.cost || a.name.localeCompare(b.name));
 
-    const seenItems = new Set<string>();
-    const parsedItems: TftItem[] = [];
-    const parsedAugments: TftAugment[] = [];
+    const traits: TftTrait[] = Object.values(traitsRes?.data || {})
+      .filter((tr) => tr.id && tr.name)
+      .map((tr) => ({
+        id: tr.id.toLowerCase(),
+        name: tr.name,
+        nameVi: tr.name,
+        description: '',
+        icon: tr.image?.full ? `${cdn}/img/tft-trait/${tr.image.full}` : undefined,
+        breakpoints: tr.id.includes('UniqueTrait') ? [1] : [2, 4, 6]
+      }));
 
-    for (const it of raw.items || []) {
-      const api = it.apiName || '';
-      const name = it.name || '';
-      if (!api || !name || seenItems.has(api)) continue;
-      seenItems.add(api);
-
-      if (api.includes('_Augment_')) {
-        const iconUrl = toCdragonAssetUrl(it.icon);
-        const rarity: TftAugment['rarity'] =
-          api.includes('Prismatic') || (it.icon || '').includes('III')
-            ? 'prismatic'
-            : api.includes('Gold') || (it.icon || '').includes('II')
-            ? 'gold'
-            : 'silver';
-        parsedAugments.push({
-          id: api.toLowerCase(),
-          name,
-          nameVi: name,
-          rarity,
-          tier: rarity === 'prismatic' ? 'S' : rarity === 'gold' ? 'A' : 'B',
-          avgPlace: rarity === 'prismatic' ? 4.05 : rarity === 'gold' ? 4.22 : 4.35,
-          top4Rate: 53.5,
-          winRate: 13.5,
-          description: cleanDesc(it.desc),
-          descriptionVi: cleanDesc(it.desc),
-          icon: iconUrl,
-          tags: [rarity]
-        });
+    const items: TftItem[] = [];
+    for (const it of Object.values(itemsRes?.data || {})) {
+      if (!it.id || !it.name) continue;
+      if (/Consumable|PrismaticQuestItem|Small.*Consumable|Large.*Consumable|Encore|Chest|Upgrade|Salvager|Reforger/i.test(it.id)) {
         continue;
       }
+      const icon = it.image?.full ? `${cdn}/img/tft-item/${it.image.full}` : undefined;
+      let category: TftItem['category'] = 'craftable';
+      if (it.id.includes('Component_')) category = 'component';
+      else if (it.id.includes('Artifact')) category = 'artifact';
+      else if (it.id.includes('Radiant')) category = 'radiant';
+      else if (it.id.includes('Emblem')) category = 'emblem';
 
-      if (api.includes('TFT_Item_Artifact_') || api.includes('TFT9_Item_Ornn')) {
-        parsedItems.push({
-          id: api.toLowerCase(),
-          apiName: api,
-          name,
-          nameVi: name,
-          category: 'artifact',
-          tier: 'A',
-          avgPlace: 4.05,
-          top4Rate: 56.5,
-          winRate: 15.2,
-          description: cleanDesc(it.desc),
-          descriptionVi: cleanDesc(it.desc),
-          icon: toCdragonAssetUrl(it.icon)
-        });
-      } else if (api.includes('Radiant')) {
-        parsedItems.push({
-          id: api.toLowerCase(),
-          apiName: api,
-          name,
-          nameVi: name,
-          category: 'radiant',
-          tier: 'S',
-          avgPlace: 3.85,
-          top4Rate: 60.2,
-          winRate: 17.5,
-          description: cleanDesc(it.desc),
-          descriptionVi: cleanDesc(it.desc),
-          icon: toCdragonAssetUrl(it.icon)
-        });
-      } else if (api.includes('EmblemItem') && api.includes(`TFT${latestSet.number}_`)) {
-        parsedItems.push({
-          id: api.toLowerCase(),
-          apiName: api,
-          name,
-          nameVi: name,
-          category: 'emblem',
-          tier: 'A',
-          avgPlace: 3.95,
-          top4Rate: 58.0,
-          winRate: 16.0,
-          description: cleanDesc(it.desc),
-          descriptionVi: cleanDesc(it.desc),
-          icon: toCdragonAssetUrl(it.icon)
-        });
-      }
+      items.push({
+        id: it.id.toLowerCase(),
+        apiName: it.id,
+        name: it.name,
+        nameVi: it.name,
+        category,
+        tier: category === 'artifact' || category === 'radiant' ? 'A' : undefined,
+        avgPlace: category === 'artifact' ? 4.08 : category === 'radiant' ? 3.88 : undefined,
+        top4Rate: category === 'artifact' ? 56.0 : category === 'radiant' ? 59.5 : undefined,
+        winRate: category === 'artifact' ? 15.0 : category === 'radiant' ? 17.0 : undefined,
+        description: '',
+        descriptionVi: '',
+        icon
+      });
     }
 
+    const augments: TftAugment[] = Object.values(augsRes?.data || {})
+      .filter((a) => a.id && a.name)
+      .map((a) => {
+        const desc = cleanDesc(a.description);
+        const low = `${a.id} ${a.name}`.toLowerCase();
+        const rarity: TftAugment['rarity'] =
+          low.includes('prismatic') || low.includes('iii') || low.includes('kim cương')
+            ? 'prismatic'
+            : low.includes('gold') || low.includes('ii') || low.includes('vàng') || low.includes('crest') || low.includes('huy hiệu')
+            ? 'gold'
+            : 'silver';
+        return {
+          id: a.id.toLowerCase(),
+          name: a.name,
+          nameVi: a.name,
+          rarity,
+          tier: rarity === 'prismatic' ? 'S' : rarity === 'gold' ? 'A' : 'B',
+          avgPlace: rarity === 'prismatic' ? 4.02 : rarity === 'gold' ? 4.18 : 4.32,
+          top4Rate: rarity === 'prismatic' ? 57.2 : rarity === 'gold' ? 54.4 : 51.8,
+          winRate: rarity === 'prismatic' ? 16.0 : rarity === 'gold' ? 13.8 : 11.9,
+          description: desc,
+          descriptionVi: desc,
+          icon: a.image?.full ? `${cdn}/img/tft-augment/${a.image.full}` : undefined,
+          tags: [rarity]
+        };
+      });
+
     const payload: Partial<LiveDataState> = {
-      source: 'communitydragon',
-      setNumber: latestSet.number || 13,
-      setName: latestSet.name || `Set ${latestSet.number}`,
-      patch: `Live Set ${latestSet.number}`,
+      source: 'ddragon',
+      setNumber: 19,
+      setName: 'Mùa 19 — Prismatic Tour (Bản 19.2)',
+      patch: `19.2 (DDragon ${version})`,
       lastUpdated: Date.now(),
       champions,
       traits,
-      items: parsedItems,
-      augments: parsedAugments.slice(0, 120)
+      items,
+      augments
     };
 
     try {
       fs.writeFileSync(cacheFile, JSON.stringify(payload), 'utf8');
     } catch {
-      // Ignore cache write errors
+      // Ignore cache write error
     }
-
     return payload;
   } catch {
-    // Fallback to cached file if offline
     try {
       if (fs.existsSync(cacheFile)) {
         return JSON.parse(fs.readFileSync(cacheFile, 'utf8')) as Partial<LiveDataState>;

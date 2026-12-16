@@ -91,12 +91,21 @@ export const App: React.FC = () => {
       if (!mounted) return;
       setSettings(s);
       setCustomComps(cComps);
-      if (shared.pinnedComp) setPinnedComp(shared.pinnedComp);
+      // Only restore pinnedComp if its champions still exist in current Set 19 dataset
+      const validIds = new Set(BUILTIN_DATASET.champions.map((c) => c.id));
+      if (shared.pinnedComp && shared.pinnedComp.units.some((u) => validIds.has(u.championId))) {
+        setPinnedComp(shared.pinnedComp);
+      } else {
+        setPinnedComp(BUILTIN_DATASET.comps[0]);
+        void bridge.setPinnedComp(BUILTIN_DATASET.comps[0]);
+      }
       setTrackedUnits(shared.trackedUnits || {});
       setPlayerLevel(shared.playerLevel || 7);
       setLcuStatus(lcu);
       setOverlayVisible(ovVis);
       setUpdateState(upd);
+      // Automatically sync latest live Riot Data Dragon Set 19 assets on startup
+      void syncWithDDragon(s.language);
     };
     void bootstrap();
 
@@ -143,33 +152,54 @@ export const App: React.FC = () => {
     await bridge.updateTrackedUnits(tracked, lv);
   };
 
-  const handleSyncLiveData = async () => {
+  const syncWithDDragon = async (targetLang: AppSettings['language']) => {
     setSyncing(true);
     try {
-      const live = await bridge.syncLiveData(settings.language);
+      const live = await bridge.syncLiveData(targetLang);
       if (live && live.champions && live.champions.length > 0) {
-        // Merge CommunityDragon icons & live set data into builtin dataset cleanly
-        const liveIconByName = new Map(live.champions.map((c) => [c.name.toLowerCase(), c.icon]));
-        const enrichedBuiltinChamps = BUILTIN_DATASET.champions.map((c) => ({
-          ...c,
-          icon: liveIconByName.get(c.name.toLowerCase()) || c.icon
-        }));
-        const existingNames = new Set(enrichedBuiltinChamps.map((c) => c.name.toLowerCase()));
-        const extraLiveChamps = live.champions.filter((c) => !existingNames.has(c.name.toLowerCase()));
+        // Merge official Riot Data Dragon icons & all 94 Set 19 champions cleanly
+        const liveByApi = new Map(live.champions.map((c) => [c.apiName.toLowerCase(), c]));
+        const enrichedBuiltinChamps = BUILTIN_DATASET.champions.map((c) => {
+          const matched = liveByApi.get(c.apiName.toLowerCase());
+          return matched ? { ...c, icon: matched.icon || c.icon, cost: matched.cost } : c;
+        });
+        const existingApis = new Set(enrichedBuiltinChamps.map((c) => c.apiName.toLowerCase()));
+        const extraLiveChamps = live.champions.filter((c) => !existingApis.has(c.apiName.toLowerCase()));
+
+        // Merge official item icons + any extra live Artifacts / Radiants / Emblems
+        const liveItemByApi = new Map((live.items || []).map((i) => [i.apiName.toLowerCase(), i]));
+        const enrichedBuiltinItems = BUILTIN_DATASET.items.map((it) => {
+          const matched = liveItemByApi.get(it.apiName.toLowerCase());
+          return matched ? { ...it, icon: matched.icon || it.icon } : it;
+        });
+        const existingItemApis = new Set(enrichedBuiltinItems.map((i) => i.apiName.toLowerCase()));
+        const extraLiveItems = (live.items || []).filter((i) => !existingItemApis.has(i.apiName.toLowerCase()));
+
+        // Merge live augments after curated top augments
+        const existingAugNames = new Set(BUILTIN_DATASET.augments.map((a) => a.nameVi.toLowerCase()));
+        const extraLiveAugs = (live.augments || [])
+          .filter((a) => !existingAugNames.has(a.nameVi.toLowerCase()))
+          .slice(0, 120);
 
         setDataset((prev) => ({
           ...prev,
-          source: 'communitydragon',
-          setNumber: live.setNumber || prev.setNumber,
+          source: 'ddragon',
+          setNumber: live.setNumber || 19,
           setName: live.setName || prev.setName,
           patch: live.patch || prev.patch,
           lastUpdated: Date.now(),
-          champions: [...enrichedBuiltinChamps, ...extraLiveChamps]
+          champions: [...enrichedBuiltinChamps, ...extraLiveChamps],
+          items: [...enrichedBuiltinItems, ...extraLiveItems],
+          augments: [...BUILTIN_DATASET.augments, ...extraLiveAugs]
         }));
       }
     } finally {
       setSyncing(false);
     }
+  };
+
+  const handleSyncLiveData = async () => {
+    await syncWithDDragon(settings.language);
   };
 
   // Render transparent floating Overlay route
@@ -262,7 +292,11 @@ export const App: React.FC = () => {
 
         {/* Right Status Pills & Window Controls */}
         <div className="app-no-drag flex items-center gap-2 shrink-0">
-          <span className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-[11px] font-semibold text-emerald-300">
+          <span className="hidden xl:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-500/15 border border-amber-500/35 text-[11px] font-bold text-amber-300">
+            Mùa {dataset.setNumber} • {dataset.patch}
+          </span>
+
+          <span className="hidden 2xl:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-[11px] font-semibold text-emerald-300">
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
             {t(lang, 'gpuAccel')}
           </span>

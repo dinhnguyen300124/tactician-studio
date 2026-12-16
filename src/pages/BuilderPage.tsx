@@ -419,7 +419,7 @@ export const BuilderPage: React.FC<BuilderPageProps> = ({
             {lang === 'vi' ? 'Chọn tướng để đặt lên bàn cờ:' : 'Pick a champion to place on board:'}
           </span>
           <div className="flex items-center gap-1">
-            {[0, 1, 2, 3, 4, 5].map((c) => (
+            {[0, 1, 2, 3, 4, 5, 7].map((c) => (
               <button
                 key={c}
                 onClick={() => setCostFilter(c)}

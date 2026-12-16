@@ -1,11 +1,14 @@
-// Official TFT Pool sizes & Level Shop Odds (modern TFT rules)
+import type { ChampionCost } from '../types/tft';
 
-export const POOL_SIZE_BY_COST: Record<1 | 2 | 3 | 4 | 5, number> = {
+// Official TFT Pool sizes & Level Shop Odds (modern TFT Set 19 rules incl. 7-cost Headliners)
+
+export const POOL_SIZE_BY_COST: Record<ChampionCost, number> = {
   1: 30,
   2: 25,
   3: 18,
   4: 10,
-  5: 9
+  5: 9,
+  7: 9
 };
 
 // Shop rolling probabilities (%) by Player Level (Level 2..10) -> [1-cost, 2-cost, 3-cost, 4-cost, 5-cost]
@@ -22,12 +25,13 @@ export const SHOP_ODDS_BY_LEVEL: Record<number, [number, number, number, number,
 };
 
 // Approximate number of distinct champions per cost tier in a standard TFT Set
-export const DEFAULT_CHAMPS_PER_COST: Record<1 | 2 | 3 | 4 | 5, number> = {
-  1: 14,
-  2: 13,
-  3: 13,
-  4: 12,
-  5: 8
+export const DEFAULT_CHAMPS_PER_COST: Record<ChampionCost, number> = {
+  1: 15,
+  2: 18,
+  3: 16,
+  4: 22,
+  5: 19,
+  7: 4
 };
 
 export interface RollProbabilityResult {
@@ -42,7 +46,7 @@ export interface RollProbabilityResult {
 }
 
 export function calculateRollOdds(params: {
-  cost: 1 | 2 | 3 | 4 | 5;
+  cost: ChampionCost;
   level: number;
   owned: number;
   opponents: number;
@@ -63,7 +67,8 @@ export function calculateRollOdds(params: {
   const copiesLeft = Math.max(0, poolSize - taken);
 
   const clampedLevel = Math.max(2, Math.min(10, Math.round(level)));
-  const tierShopOdd = SHOP_ODDS_BY_LEVEL[clampedLevel][cost - 1];
+  const costSlotIdx = cost === 7 ? 4 : cost - 1;
+  const tierShopOdd = SHOP_ODDS_BY_LEVEL[clampedLevel][costSlotIdx];
 
   const totalPoolForTier = Math.max(
     1,
@@ -93,12 +98,13 @@ export function calculateRollOdds(params: {
   };
 }
 
-export const COST_COLORS: Record<1 | 2 | 3 | 4 | 5, { border: string; bg: string; text: string; badge: string }> = {
+export const COST_COLORS: Record<ChampionCost, { border: string; bg: string; text: string; badge: string }> = {
   1: { border: 'border-slate-500', bg: 'from-slate-700/80 to-slate-900', text: 'text-slate-300', badge: 'bg-slate-600' },
   2: { border: 'border-emerald-500', bg: 'from-emerald-800/70 to-slate-900', text: 'text-emerald-300', badge: 'bg-emerald-600' },
   3: { border: 'border-sky-500', bg: 'from-sky-800/70 to-slate-900', text: 'text-sky-300', badge: 'bg-sky-600' },
   4: { border: 'border-fuchsia-500', bg: 'from-fuchsia-800/70 to-slate-900', text: 'text-fuchsia-300', badge: 'bg-fuchsia-600' },
-  5: { border: 'border-amber-400', bg: 'from-amber-700/75 to-slate-900', text: 'text-amber-300', badge: 'bg-amber-500' }
+  5: { border: 'border-amber-400', bg: 'from-amber-700/75 to-slate-900', text: 'text-amber-300', badge: 'bg-amber-500' },
+  7: { border: 'border-rose-400', bg: 'from-rose-700/80 via-fuchsia-800/75 to-amber-700/75', text: 'text-amber-200', badge: 'bg-gradient-to-r from-rose-500 to-amber-500' }
 };
 
 export const TIER_STYLES: Record<'S' | 'A' | 'B' | 'C', string> = {

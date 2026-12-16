@@ -68,7 +68,9 @@ export const HexBoard: React.FC<HexBoardProps> = ({
                     isSelected
                       ? 'bg-rose-500 scale-105'
                       : champ
-                      ? champ.cost === 5
+                      ? champ.cost === 7
+                        ? 'bg-gradient-to-tr from-rose-500 via-amber-400 to-fuchsia-500'
+                        : champ.cost === 5
                         ? 'bg-amber-400'
                         : champ.cost === 4
                         ? 'bg-fuchsia-500'

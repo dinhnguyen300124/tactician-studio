@@ -13,11 +13,13 @@ export interface TftTrait {
   breakpoints: number[]; // e.g., [2, 4, 6]
 }
 
+export type ChampionCost = 1 | 2 | 3 | 4 | 5 | 7;
+
 export interface TftChampion {
   id: string;
   apiName: string;
   name: string;
-  cost: 1 | 2 | 3 | 4 | 5;
+  cost: ChampionCost;
   traits: string[];
   role: 'Tank' | 'AD Carry' | 'AP Carry' | 'Fighter' | 'Assassin' | 'Support';
   icon?: string;
@@ -205,7 +207,7 @@ export interface LcuMatchRecord {
 }
 
 export interface LiveDataState {
-  source: 'communitydragon' | 'builtin';
+  source: 'ddragon' | 'communitydragon' | 'builtin';
   setNumber: number;
   setName: string;
   patch: string;

@@ -71,7 +71,7 @@ export const ChampionsPage: React.FC<ChampionsPageProps> = ({
           </div>
 
           <div className="flex items-center gap-1">
-            {[0, 1, 2, 3, 4, 5].map((cost) => (
+            {[0, 1, 2, 3, 4, 5, 7].map((cost) => (
               <button
                 key={cost}
                 onClick={() => setCostFilter(cost)}
