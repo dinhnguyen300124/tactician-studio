@@ -4,7 +4,10 @@ import {
   Dices,
   Lock,
   Minus,
+  Pin,
   Plus,
+  ScanSearch,
+  Search,
   Sparkles,
   Star,
   Unlock,
@@ -12,14 +15,24 @@ import {
 } from 'lucide-react';
 import { ChampionAvatar, ItemMiniIcon } from '../components/ChampionAvatar';
 import { HexBoard } from '../components/HexBoard';
-import { calculateRollOdds, POOL_SIZE_BY_COST, SHOP_ODDS_BY_LEVEL } from '../data/tftRules';
+import {
+  evaluateAdvisorOption,
+  markBestPick,
+  matchOcrLinesToGameElements,
+  normalizeVi
+} from '../data/advisor';
+import type { AdvisorOption, ShopMatchHit } from '../data/advisor';
+import { calculateRollOdds, POOL_SIZE_BY_COST, SHOP_ODDS_BY_LEVEL, TIER_STYLES } from '../data/tftRules';
 import { t } from '../i18n/translations';
 import { bridge } from '../lib/bridge';
+import type { ScreenScanResult } from '../lib/bridge';
 import type {
   AppSettings,
   TeamComp,
+  TftAugment,
   TftChampion,
   TftItem,
+  TftTrait,
   TrackedUnitState
 } from '../types/tft';
 
@@ -27,15 +40,22 @@ interface OverlayViewProps {
   settings: AppSettings;
   champions: TftChampion[];
   items: TftItem[];
+  traits: TftTrait[];
+  augments: TftAugment[];
+  comps: TeamComp[];
+  patch: string;
   pinnedComp: TeamComp | null;
   trackedUnits: Record<string, TrackedUnitState>;
   playerLevel: number;
   onUpdateTracked: (tracked: Record<string, TrackedUnitState>, level: number) => void;
+  onPinComp: (comp: TeamComp) => void;
 }
 
 function playAlertTone(): void {
   try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     const ctx = new AudioCtx();
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
@@ -57,20 +77,204 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   settings,
   champions,
   items,
+  traits,
+  augments,
+  comps,
+  patch,
   pinnedComp,
   trackedUnits,
   playerLevel,
-  onUpdateTracked
+  onUpdateTracked,
+  onPinComp
 }) => {
   const lang = settings.language;
-  const [tab, setTab] = useState<'comp' | 'pool' | 'odds'>('comp');
+  const [tab, setTab] = useState<'comp' | 'advisor' | 'pool' | 'odds'>('comp');
   const [addChampId, setAddChampId] = useState<string>('');
   const prevAlertKeysRef = useRef<Set<string>>(new Set());
+
+  // Advisor & Screen OCR state
+  const [scanMode, setScanMode] = useState<'auto' | 'augment' | 'item' | 'shop'>('auto');
+  const [scanning, setScanning] = useState(false);
+  const [scanNotice, setScanNotice] = useState<string>('');
+  const [advisorOptions, setAdvisorOptions] = useState<AdvisorOption[]>([]);
+  const [shopHits, setShopHits] = useState<ShopMatchHit[]>([]);
+  const [manualQuery, setManualQuery] = useState('');
 
   const champMap = useMemo(() => new Map(champions.map((c) => [c.id, c])), [champions]);
   const itemMap = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);
 
-  // Combine explicitly tracked units + pinned comp units so Pool Tracker is immediately populated
+  const marked3StarIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const [id, st] of Object.entries(trackedUnits)) {
+      if (st.marked3Star) set.add(id);
+    }
+    for (const u of pinnedComp?.units || []) {
+      if (u.stars === 3) set.add(u.championId);
+    }
+    return set;
+  }, [trackedUnits, pinnedComp]);
+
+  // Apply OCR scan result from global hotkey Alt+S or button click
+  const applyScanResult = (res: ScreenScanResult, forcedMode?: 'auto' | 'augment' | 'item' | 'shop') => {
+    const useMode = forcedMode || scanMode;
+    if (!res.ok) {
+      setScanNotice(
+        lang === 'vi'
+          ? `Không quét được màn hình (${res.error || 'lỗi OCR'}). Bạn vẫn có thể gõ tên bên dưới để so sánh ngay.`
+          : `Scan failed (${res.error || 'OCR error'}). You can type names below to compare instantly.`
+      );
+      return;
+    }
+
+    const matched = matchOcrLinesToGameElements({
+      lines: res.lines,
+      mode: useMode,
+      augments,
+      items,
+      champions,
+      pinnedComp,
+      marked3StarIds,
+      comps,
+      traits,
+      lang
+    });
+
+    setShopHits(matched.shopHits);
+    if (matched.options.length > 0) {
+      setAdvisorOptions(matched.options);
+      setScanNotice(
+        lang === 'vi'
+          ? `Quét xong (${res.durationMs}ms): nhận diện ${matched.options.length} ${
+              matched.detectedKind === 'item' ? 'Trang bị / Tạo Tác' : 'Lõi Nâng Cấp'
+            }${matched.shopHits.length > 0 ? ` & ${matched.shopHits.length} thẻ Shop` : ''}.`
+          : `Scanned (${res.durationMs}ms): detected ${matched.options.length} ${
+              matched.detectedKind === 'item' ? 'Items' : 'Augments'
+            }.`
+      );
+    } else if (matched.shopHits.length > 0) {
+      setScanNotice(
+        lang === 'vi'
+          ? `Quét Shop xong (${res.durationMs}ms): tìm thấy ${matched.shopHits.length} tướng trên cửa hàng.`
+          : `Shop scanned (${res.durationMs}ms): found ${matched.shopHits.length} champions.`
+      );
+    } else {
+      setScanNotice(
+        lang === 'vi'
+          ? `Đã quét (${res.durationMs}ms) nhưng chưa thấy tên Lõi/Đồ rõ trên màn hình — hãy mở bảng chọn Lõi/Tạo Tác hoặc gõ nhanh 2–3 chữ bên dưới.`
+          : `Scanned (${res.durationMs}ms) — no Augment/Item screen detected. Open selection or type below.`
+      );
+    }
+  };
+
+  // Keep latest callback ref for Electron IPC listener
+  const applyScanRef = useRef(applyScanResult);
+  applyScanRef.current = applyScanResult;
+
+  useEffect(() => {
+    return bridge.onScreenScanResult((res) => {
+      setTab('advisor');
+      applyScanRef.current(res);
+    });
+  }, []);
+
+  // Re-score manual/scanned options automatically whenever user changes pinned comp!
+  useEffect(() => {
+    setAdvisorOptions((prev) => {
+      if (prev.length === 0) return prev;
+      const rescored = prev.map((opt) =>
+        evaluateAdvisorOption({
+          kind: opt.kind,
+          item: opt.kind === 'item' ? itemMap.get(opt.id) : undefined,
+          augment: opt.kind === 'augment' ? augments.find((a) => a.id === opt.id) : undefined,
+          pinnedComp,
+          comps,
+          champions,
+          traits,
+          lang
+        })
+      );
+      markBestPick(rescored);
+      return rescored;
+    });
+  }, [pinnedComp, comps, champions, traits, augments, itemMap, lang]);
+
+  const handleManualScanClick = async () => {
+    setScanning(true);
+    setScanNotice(lang === 'vi' ? 'Đang quét màn hình game (Windows OCR)...' : 'Scanning screen (Windows OCR)...');
+    const res = await bridge.scanScreenOcr();
+    setScanning(false);
+    applyScanResult(res);
+  };
+
+  // Manual quick-search dropdown suggestions (both Augments & Items/Artifacts/Radiants/Emblems)
+  const manualSuggestions = useMemo(() => {
+    const q = normalizeVi(manualQuery);
+    if (q.length < 2) return [];
+    const results: Array<{ kind: 'augment' | 'item'; id: string; label: string; sub: string; item?: TftItem; aug?: TftAugment }> = [];
+
+    if (scanMode !== 'item') {
+      for (const a of augments) {
+        if (normalizeVi(a.nameVi).includes(q) || normalizeVi(a.name).includes(q)) {
+          results.push({
+            kind: 'augment',
+            id: a.id,
+            label: lang === 'vi' ? a.nameVi : a.name,
+            sub: `Lõi • ${a.rarity.toUpperCase()}`,
+            aug: a
+          });
+          if (results.length >= 6) break;
+        }
+      }
+    }
+
+    if (scanMode !== 'augment') {
+      for (const it of items) {
+        if (it.category === 'component') continue;
+        if (normalizeVi(it.nameVi).includes(q) || normalizeVi(it.name).includes(q)) {
+          results.push({
+            kind: 'item',
+            id: it.id,
+            label: lang === 'vi' ? it.nameVi : it.name,
+            sub: `${it.category.toUpperCase()}${it.avgPlace ? ` • TB ${it.avgPlace.toFixed(2)}` : ''}`,
+            item: it
+          });
+          if (results.length >= 10) break;
+        }
+      }
+    }
+
+    return results.slice(0, 8);
+  }, [manualQuery, scanMode, augments, items, lang]);
+
+  const handleAddManualOption = (entry: (typeof manualSuggestions)[number]) => {
+    const opt = evaluateAdvisorOption({
+      kind: entry.kind,
+      item: entry.item,
+      augment: entry.aug,
+      pinnedComp,
+      comps,
+      champions,
+      traits,
+      lang
+    });
+    setAdvisorOptions((prev) => {
+      if (prev.some((x) => x.id === opt.id)) return prev;
+      const next = [...prev.slice(-3), opt];
+      markBestPick(next);
+      return next;
+    });
+    setManualQuery('');
+  };
+
+  const handleRemoveAdvisorOption = (id: string) => {
+    setAdvisorOptions((prev) => {
+      const next = prev.filter((x) => x.id !== id);
+      markBestPick(next);
+      return next;
+    });
+  };
+
+  // Pool tracker list
   const trackedList = useMemo(() => {
     const ids = new Set<string>(Object.keys(trackedUnits));
     if (pinnedComp) {
@@ -95,7 +299,6 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
       .sort((a, b) => Number(b.state.marked3Star) - Number(a.state.marked3Star) || b.champ.cost - a.champ.cost);
   }, [trackedUnits, pinnedComp, champMap]);
 
-  // Trigger audio chime when a new 3-star alert fires
   const activeAlerts = useMemo(() => {
     if (!settings.alert3Star) return [];
     const alerts: Array<{ champ: TftChampion; type: 'opponent' | 'self' | 'blocked'; count: number }> = [];
@@ -143,11 +346,25 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
 
   const handleAddTrack = () => {
     if (!addChampId) return;
-    mutateUnit(addChampId, (u) => ({ ...u, marked3Star: true }));
+    mutateUnit(addChampId, (u) => ({ ...u, marked3Star: settings.mark3Star }));
     setAddChampId('');
   };
 
+  // Switch away from pool tab if user disables poolTracker in Settings
+  useEffect(() => {
+    if (!settings.poolTracker && tab === 'pool') {
+      setTab('comp');
+    }
+  }, [settings.poolTracker, tab]);
+
   const bgAlpha = Math.max(0.35, Math.min(1, settings.overlayOpacity));
+
+  const overlayTabs: Array<{ id: 'comp' | 'advisor' | 'pool' | 'odds'; label: string; hidden?: boolean }> = [
+    { id: 'comp', label: t(lang, 'overlayCompTab') },
+    { id: 'advisor', label: lang === 'vi' ? 'Chọn Lõi/Đồ' : 'Advisor' },
+    { id: 'pool', label: t(lang, 'overlayPoolTab'), hidden: !settings.poolTracker },
+    { id: 'odds', label: t(lang, 'overlayOddsTab') }
+  ];
 
   return (
     <div
@@ -155,9 +372,9 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
       className="h-screen w-screen flex flex-col rounded-xl border border-slate-700/80 text-slate-100 overflow-hidden shadow-2xl select-none"
     >
       {/* Draggable Overlay Header */}
-      <div className="app-drag px-3 py-2 bg-black/45 border-b border-slate-700/70 flex items-center justify-between gap-2">
+      <div className="app-drag px-3 py-2 bg-black/50 border-b border-slate-700/70 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
-          <span className="w-2.5 h-2.5 rounded-full bg-rose-500 shadow shadow-rose-500/70 shrink-0" />
+          <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 shadow shadow-emerald-500/70 shrink-0" />
           <span className="text-xs font-extrabold tracking-tight text-white truncate">
             {pinnedComp
               ? lang === 'vi'
@@ -165,9 +382,23 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                 : pinnedComp.name
               : 'Tactician Overlay'}
           </span>
+          <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[9px] font-bold shrink-0">
+            {patch}
+          </span>
         </div>
 
         <div className="app-no-drag flex items-center gap-1 shrink-0">
+          <button
+            onClick={() => {
+              setTab('advisor');
+              void handleManualScanClick();
+            }}
+            title={`${lang === 'vi' ? 'Quét Lõi / Tạo Tác / Shop' : 'Scan Screen'} (${settings.hotkeyScanScreen})`}
+            className="px-1.5 py-1 rounded text-[10px] font-bold flex items-center gap-1 bg-rose-500/25 hover:bg-rose-500 text-rose-200 hover:text-white border border-rose-500/40 transition-all"
+          >
+            <ScanSearch className="w-3 h-3" />
+            OCR
+          </button>
           <button
             onClick={() => bridge.setOverlayClickThrough(!settings.overlayClickThrough)}
             title={`${t(lang, 'hotkeyLockLabel')} (${settings.hotkeyToggleLock})`}
@@ -178,7 +409,6 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
             }`}
           >
             {settings.overlayClickThrough ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
-            {settings.overlayClickThrough ? t(lang, 'overlayLocked') : t(lang, 'overlayUnlocked')}
           </button>
           <button
             onClick={() => bridge.toggleOverlay(false)}
@@ -202,21 +432,21 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
               {al.type === 'opponent' && (
                 <span>
                   {lang === 'vi'
-                    ? `CẢNH BÁO 3★: Đối thủ đang giữ ${al.count} ${al.champ.name} — hãy chặn thẻ!`
-                    : `3★ ALERT: Opponent holds ${al.count} ${al.champ.name} — contest now!`}
+                    ? `CẢNH BÁO 3★: Đối thủ giữ ${al.count} ${al.champ.name} — chặn thẻ ngay!`
+                    : `3★ ALERT: Opponent holds ${al.count} ${al.champ.name}!`}
                 </span>
               )}
               {al.type === 'self' && (
                 <span>
                   {lang === 'vi'
-                    ? `SẮP 3★: Bạn đã có ${al.count}/9 ${al.champ.name} (thiếu ${9 - al.count})!`
-                    : `NEAR 3★: You have ${al.count}/9 ${al.champ.name} (${9 - al.count} left)!`}
+                    ? `SẮP 3★: Bạn có ${al.count}/9 ${al.champ.name} (thiếu ${9 - al.count})!`
+                    : `NEAR 3★: You have ${al.count}/9 ${al.champ.name}!`}
                 </span>
               )}
               {al.type === 'blocked' && (
                 <span className="text-amber-300">
                   {lang === 'vi'
-                    ? `HẾT BỂ 3★: ${al.champ.name} chỉ còn ${al.count} bản sao trong bể!`
+                    ? `HẾT BỂ 3★: ${al.champ.name} chỉ còn ${al.count} con trong bể!`
                     : `CONTESTED: Only ${al.count} ${al.champ.name} left in pool!`}
                 </span>
               )}
@@ -227,25 +457,21 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
 
       {/* Overlay Tabs */}
       <div className="px-2 pt-2 pb-1.5 flex items-center gap-1 border-b border-slate-800">
-        {(
-          [
-            ['comp', t(lang, 'overlayCompTab')],
-            ['pool', t(lang, 'overlayPoolTab')],
-            ['odds', t(lang, 'overlayOddsTab')]
-          ] as const
-        ).map(([k, label]) => (
-          <button
-            key={k}
-            onClick={() => setTab(k)}
-            className={`flex-1 py-1.5 rounded-lg text-[11px] font-bold transition-all ${
-              tab === k
-                ? 'bg-rose-500 text-white shadow-sm shadow-rose-500/40'
-                : 'bg-slate-900/70 text-slate-400 hover:text-white'
-            }`}
-          >
-            {label}
-          </button>
-        ))}
+        {overlayTabs
+          .filter((tb) => !tb.hidden)
+          .map((tb) => (
+            <button
+              key={tb.id}
+              onClick={() => setTab(tb.id)}
+              className={`flex-1 py-1.5 rounded-lg text-[10px] font-bold transition-all whitespace-nowrap px-1 ${
+                tab === tb.id
+                  ? 'bg-rose-500 text-white shadow-sm shadow-rose-500/40'
+                  : 'bg-slate-900/70 text-slate-400 hover:text-white'
+              }`}
+            >
+              {tb.label}
+            </button>
+          ))}
       </div>
 
       {/* Overlay Content */}
@@ -293,7 +519,6 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                   </div>
                 )}
 
-                {/* Core Artifacts Strip */}
                 {pinnedComp.coreArtifacts.length > 0 && (
                   <div className="bg-black/35 border border-slate-800 rounded-xl p-2.5">
                     <div className="text-[10px] font-bold uppercase text-amber-400 mb-1.5">
@@ -319,24 +544,256 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
               </>
             ) : (
               <div className="text-center py-10 text-xs text-slate-400 space-y-2">
-                <p>
-                  {lang === 'vi'
-                    ? 'Chưa có đội hình nào được ghim.'
-                    : 'No team composition pinned yet.'}
-                </p>
-                <p className="text-[11px] text-slate-500">
-                  {lang === 'vi'
-                    ? `Bấm "Ghim lên Overlay" ở tab Đội hình hoặc bấm ${settings.hotkeyShowMain} để mở cửa sổ chính.`
-                    : `Click "Pin to Overlay" in Comps or press ${settings.hotkeyShowMain} to open the main app.`}
-                </p>
+                <p>{lang === 'vi' ? 'Chưa có đội hình nào được ghim.' : 'No team comp pinned yet.'}</p>
               </div>
             )}
           </>
         )}
 
-        {tab === 'pool' && (
+        {/* BRAND-NEW: In-Game Augment / Artifact / Item / Shop Advisor Tab */}
+        {tab === 'advisor' && (
           <div className="space-y-2.5">
-            {/* Level Selector + Add Champion */}
+            {/* Scan Controls */}
+            <div className="bg-black/45 border border-rose-500/35 rounded-xl p-2.5 space-y-2">
+              <div className="flex items-center justify-between gap-1.5">
+                <button
+                  onClick={handleManualScanClick}
+                  disabled={scanning}
+                  className="flex-1 py-2 px-3 rounded-lg bg-gradient-to-r from-rose-500 to-amber-500 hover:from-rose-600 hover:to-amber-600 text-white font-extrabold text-xs flex items-center justify-center gap-1.5 shadow disabled:opacity-50"
+                >
+                  <ScanSearch className={`w-4 h-4 ${scanning ? 'animate-spin' : ''}`} />
+                  {scanning
+                    ? lang === 'vi'
+                      ? 'Đang quét...'
+                      : 'Scanning...'
+                    : lang === 'vi'
+                    ? `Quét màn hình (${settings.hotkeyScanScreen})`
+                    : `Scan Screen (${settings.hotkeyScanScreen})`}
+                </button>
+                {advisorOptions.length > 0 && (
+                  <button
+                    onClick={() => {
+                      setAdvisorOptions([]);
+                      setShopHits([]);
+                      setScanNotice('');
+                    }}
+                    className="px-2 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10px] text-slate-300 font-bold"
+                  >
+                    Xóa
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-4 gap-1">
+                {(
+                  [
+                    ['auto', lang === 'vi' ? 'Tự động' : 'Auto'],
+                    ['augment', lang === 'vi' ? '3 Lõi' : 'Augments'],
+                    ['item', lang === 'vi' ? 'Đồ/Cổ Vật' : 'Items'],
+                    ['shop', lang === 'vi' ? 'Shop 5 thẻ' : 'Shop']
+                  ] as const
+                ).map(([m, label]) => (
+                  <button
+                    key={m}
+                    onClick={() => setScanMode(m)}
+                    className={`py-1 rounded text-[10px] font-bold ${
+                      scanMode === m
+                        ? 'bg-rose-500/25 border border-rose-500/60 text-rose-200'
+                        : 'bg-slate-900 border border-slate-800 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Manual Quick Search Input */}
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  value={manualQuery}
+                  onChange={(e) => setManualQuery(e.target.value)}
+                  placeholder={
+                    lang === 'vi'
+                      ? 'Gõ nhanh tên Lõi / Tạo Tác / Ấn để so sánh...'
+                      : 'Type Augment / Artifact / Item name to compare...'
+                  }
+                  className="w-full bg-slate-950 border border-slate-700 rounded-lg pl-8 pr-2.5 py-1.5 text-[11px] text-white placeholder:text-slate-500 focus:outline-none focus:border-rose-500"
+                />
+                {manualSuggestions.length > 0 && (
+                  <div className="absolute left-0 right-0 top-full mt-1 bg-slate-950 border border-slate-700 rounded-lg shadow-2xl z-30 max-h-44 overflow-y-auto divide-y divide-slate-800">
+                    {manualSuggestions.map((s) => (
+                      <button
+                        key={`${s.kind}-${s.id}`}
+                        onClick={() => handleAddManualOption(s)}
+                        className="w-full px-2.5 py-1.5 text-left hover:bg-rose-500/20 flex items-center justify-between gap-2"
+                      >
+                        <span className="text-[11px] font-semibold text-white truncate">{s.label}</span>
+                        <span className="text-[9px] text-amber-300 shrink-0">{s.sub}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {scanNotice && <div className="text-[10px] text-sky-300 leading-snug">{scanNotice}</div>}
+            </div>
+
+            {/* Detected Shop 5 Cards Strip */}
+            {settings.shopCardHint && shopHits.length > 0 && (
+              <div className="bg-black/45 border border-emerald-500/35 rounded-xl p-2.5 space-y-1.5">
+                <div className="text-[10px] font-bold text-emerald-300 uppercase">
+                  {lang === 'vi' ? 'Thẻ Shop vừa quét:' : 'Detected Shop Cards:'}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {shopHits.map((hit, idx) => (
+                    <div
+                      key={`${hit.champion.id}-${idx}`}
+                      className={`px-2 py-1 rounded-lg border flex items-center gap-1.5 text-[10px] font-bold ${
+                        hit.inPinnedComp || hit.marked3Star
+                          ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200 animate-pulse'
+                          : 'bg-slate-900 border-slate-800 text-slate-400'
+                      }`}
+                    >
+                      <ChampionAvatar champion={hit.champion} size="xs" />
+                      <div>
+                        <div>{hit.champion.name}</div>
+                        {(hit.inPinnedComp || hit.marked3Star) && (
+                          <div className="text-[9px] text-amber-300">
+                            {hit.marked3Star ? '★ MUA 3★!' : '✓ ĐÚNG BÀI!'}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Side-by-side Evaluated Options (Augments / Artifacts / Radiants / Emblems) */}
+            {advisorOptions.length > 0 ? (
+              <div className="space-y-2.5">
+                {advisorOptions.map((opt) => (
+                  <div
+                    key={`${opt.kind}-${opt.id}`}
+                    className={`rounded-xl p-2.5 border space-y-2 transition-all ${
+                      opt.isRecommendedPick
+                        ? 'bg-emerald-950/35 border-emerald-400 shadow-md shadow-emerald-500/15'
+                        : 'bg-black/45 border-slate-800'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        {settings.artifactRadiantRankings && (
+                          <span
+                            className={`w-6 h-6 rounded-md flex items-center justify-center font-black text-xs shrink-0 ${TIER_STYLES[opt.tier]}`}
+                          >
+                            {opt.tier}
+                          </span>
+                        )}
+                        {opt.icon && (
+                          <img
+                            src={opt.icon}
+                            alt={opt.nameVi}
+                            className="w-7 h-7 rounded border border-slate-700 object-cover shrink-0"
+                            onError={(e) => {
+                              (e.currentTarget as HTMLImageElement).style.display = 'none';
+                            }}
+                          />
+                        )}
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-xs font-extrabold text-white truncate">
+                              {lang === 'vi' ? opt.nameVi : opt.name}
+                            </span>
+                            {opt.isRecommendedPick && (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-500 text-slate-950 text-[9px] font-black">
+                                ★ {lang === 'vi' ? 'NÊN CHỌN' : 'BEST PICK'}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2 text-[10px] text-slate-400 mt-0.5">
+                            {opt.avgPlace && (
+                              <span>
+                                TB <strong className="text-amber-300">{opt.avgPlace.toFixed(2)}</strong>
+                              </span>
+                            )}
+                            {opt.top4Rate && (
+                              <span>
+                                Top4 <strong className="text-emerald-400">{opt.top4Rate.toFixed(1)}%</strong>
+                              </span>
+                            )}
+                            <span>
+                              {lang === 'vi' ? 'Hợp bài ghim:' : 'Comp fit:'}{' '}
+                              <strong className="text-sky-300">{opt.pinnedSynergyScore}%</strong>
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <button
+                        onClick={() => handleRemoveAdvisorOption(opt.id)}
+                        className="p-0.5 text-slate-500 hover:text-white shrink-0"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    <div className="text-[10px] text-emerald-200/90 bg-black/35 rounded px-2 py-1 border border-slate-800/80">
+                      {opt.pinnedReason}
+                    </div>
+
+                    {/* Best Comps for this Augment / Item (1-click pivot!) */}
+                    {settings.smartArtifactMatcher && opt.bestComps.length > 0 && (
+                      <div className="space-y-1">
+                        <div className="text-[9px] font-bold uppercase text-amber-400">
+                          {lang === 'vi' ? 'Hợp nhất với đội hình (bấm để ghim):' : 'Best Matching Comps:'}
+                        </div>
+                        <div className="space-y-1">
+                          {opt.bestComps.slice(0, 2).map((mc) => (
+                            <button
+                              key={mc.comp.id}
+                              onClick={() => onPinComp(mc.comp)}
+                              className="w-full px-2 py-1 rounded-lg bg-slate-900/90 hover:bg-rose-500/20 border border-slate-800 hover:border-rose-500/50 flex items-center justify-between gap-2 text-left transition-all"
+                            >
+                              <div className="min-w-0">
+                                <div className="text-[10px] font-bold text-slate-100 truncate">
+                                  [{mc.comp.tier}] {lang === 'vi' ? mc.comp.nameVi : mc.comp.name}
+                                  {mc.holderName ? ` → ${mc.holderName}` : ''}
+                                </div>
+                                <div className="text-[9px] text-slate-400 truncate">{mc.reason}</div>
+                              </div>
+                              <span className="inline-flex items-center gap-0.5 text-[9px] font-bold text-amber-300 shrink-0">
+                                <Pin className="w-2.5 h-2.5" />
+                                {mc.score}%
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="text-center py-6 px-3 text-[11px] text-slate-400 bg-black/30 rounded-xl border border-slate-800 space-y-1.5">
+                <p className="font-bold text-slate-200">
+                  {lang === 'vi'
+                    ? 'Tư vấn chọn Lõi, Tạo Tác, Ánh Sáng & Shop ngay trong trận'
+                    : 'In-Game Augment, Artifact, Item & Shop Advisor'}
+                </p>
+                <p>
+                  {lang === 'vi'
+                    ? `Khi game hiện bảng chọn 3 Lõi hoặc 4 Tạo Tác, bấm phím tắt ${settings.hotkeyScanScreen} (hoặc nút Quét màn hình ở trên) — app sẽ tự đọc tên, xếp bậc S/A/B, chấm lựa chọn ngon nhất và gợi ý đội hình hợp nhất!`
+                    : `Press ${settings.hotkeyScanScreen} when Augment or Armory selection appears to auto-rank S/A/B and see matching comps!`}
+                </p>
+              </div>
+            )}
+          </div>
+        )}
+
+        {tab === 'pool' && settings.poolTracker && (
+          <div className="space-y-2.5">
             <div className="flex items-center justify-between gap-2 bg-black/40 border border-slate-800 rounded-xl p-2">
               <div className="flex items-center gap-1.5 text-xs">
                 <span className="text-slate-400 font-semibold">Lv</span>
@@ -378,7 +835,6 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
               </div>
             </div>
 
-            {/* Tracked Champions Pool List */}
             {trackedList.map(({ champ, state }) => {
               const odds = calculateRollOdds({
                 cost: champ.cost,
@@ -419,9 +875,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                                 state.marked3Star ? 'text-amber-300' : 'text-slate-600 hover:text-slate-300'
                               }`}
                             >
-                              <Star
-                                className={`w-3.5 h-3.5 ${state.marked3Star ? 'fill-amber-300' : ''}`}
-                              />
+                              <Star className={`w-3.5 h-3.5 ${state.marked3Star ? 'fill-amber-300' : ''}`} />
                             </button>
                           )}
                         </div>
@@ -435,7 +889,6 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                       </div>
                     </div>
 
-                    {/* Counters: Yours & Opponents */}
                     <div className="flex items-center gap-2 shrink-0 text-[10px]">
                       <div className="flex flex-col items-center">
                         <span className="text-slate-400">{t(lang, 'yourCopies')}</span>
@@ -451,10 +904,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                           <span className="w-4 text-center font-bold text-emerald-300">{state.owned}</span>
                           <button
                             onClick={() =>
-                              mutateUnit(champ.id, (u) => ({
-                                ...u,
-                                owned: Math.min(9, u.owned + 1)
-                              }))
+                              mutateUnit(champ.id, (u) => ({ ...u, owned: Math.min(9, u.owned + 1) }))
                             }
                             className="w-4 h-4 rounded bg-slate-800 hover:bg-emerald-600 flex items-center justify-center"
                           >
@@ -468,10 +918,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                         <div className="flex items-center gap-1 mt-0.5">
                           <button
                             onClick={() =>
-                              mutateUnit(champ.id, (u) => ({
-                                ...u,
-                                opponents: Math.max(0, u.opponents - 1)
-                              }))
+                              mutateUnit(champ.id, (u) => ({ ...u, opponents: Math.max(0, u.opponents - 1) }))
                             }
                             className="w-4 h-4 rounded bg-slate-800 hover:bg-slate-700 flex items-center justify-center"
                           >
@@ -494,7 +941,6 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                     </div>
                   </div>
 
-                  {/* Pool Progress Bar */}
                   <div className="mt-2 h-1.5 rounded-full bg-slate-800 overflow-hidden">
                     <div
                       style={{ width: `${pctLeft}%` }}
@@ -560,8 +1006,8 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
               <div className="font-bold text-slate-300 mb-1.5">
                 {lang === 'vi' ? 'Tổng số bản sao mỗi tướng trong bể:' : 'Total copies per champion in pool:'}
               </div>
-              <div className="grid grid-cols-5 gap-1.5 text-center">
-                {([1, 2, 3, 4, 5] as const).map((cost) => (
+              <div className="grid grid-cols-6 gap-1 text-center">
+                {([1, 2, 3, 4, 5, 7] as const).map((cost) => (
                   <div key={cost} className="bg-slate-900 rounded-lg py-1.5 border border-slate-800">
                     <div className="text-[10px] text-slate-400">{cost}🟡</div>
                     <div className="font-black text-amber-300">{POOL_SIZE_BY_COST[cost]}</div>
@@ -576,8 +1022,8 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
       {/* Footer Hotkey Hint */}
       <div className="px-3 py-1.5 bg-black/50 border-t border-slate-800 flex items-center justify-between text-[10px] text-slate-500">
         <span>Overlay: {settings.hotkeyToggleOverlay}</span>
+        <span>OCR: {settings.hotkeyScanScreen}</span>
         <span>Lock: {settings.hotkeyToggleLock}</span>
-        <span>Matcher: {settings.hotkeyArtifactMatcher}</span>
       </div>
     </div>
   );

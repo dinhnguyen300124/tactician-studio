@@ -279,10 +279,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           {t(lang, 'settingsHotkeysTitle')}
         </h3>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-3">
           {(
             [
               ['hotkeyToggleOverlay', t(lang, 'hotkeyOverlayLabel')],
+              ['hotkeyScanScreen', lang === 'vi' ? 'Quét Lõi / Tạo Tác / Shop (OCR)' : 'Scan Augments / Items / Shop (OCR)'],
               ['hotkeyShowMain', t(lang, 'hotkeyMainLabel')],
               ['hotkeyArtifactMatcher', t(lang, 'hotkeyArtifactLabel')],
               ['hotkeyToggleLock', t(lang, 'hotkeyLockLabel')]

@@ -12,6 +12,8 @@ import type {
   UpdateState
 } from '../src/types/tft';
 
+import type { ScreenScanResult } from './ocr';
+
 export interface TacticianBridge {
   // Window controls
   minimizeMain: () => Promise<void>;
@@ -41,7 +43,9 @@ export interface TacticianBridge {
   updateTrackedUnits: (tracked: Record<string, TrackedUnitState>, playerLevel: number) => Promise<void>;
 
   // Live MetaTFT + Data Dragon Sync
+  getCachedLiveData: () => Promise<Partial<LiveDataState> | null>;
   syncLiveData: (lang: Language, rankTier?: 'diamond_plus' | 'all') => Promise<Partial<LiveDataState> | null>;
+  scanScreenOcr: () => Promise<ScreenScanResult>;
 
   // LCU API
   getLcuStatus: () => Promise<LcuStatus>;
@@ -74,6 +78,8 @@ export interface TacticianBridge {
   onNavigateTab: (cb: (tab: string) => void) => () => void;
   onOverlayVisibilityChanged: (cb: (visible: boolean) => void) => () => void;
   onUpdateStateChanged: (cb: (state: UpdateState) => void) => () => void;
+  onDatasetChanged: (cb: (live: Partial<LiveDataState>) => void) => () => void;
+  onScreenScanResult: (cb: (result: ScreenScanResult) => void) => () => void;
 }
 
 const api: TacticianBridge = {
@@ -96,7 +102,9 @@ const api: TacticianBridge = {
   setPinnedComp: (comp) => ipcRenderer.invoke('shared:setPinnedComp', comp),
   updateTrackedUnits: (tracked, playerLevel) => ipcRenderer.invoke('shared:updateTracked', tracked, playerLevel),
 
+  getCachedLiveData: () => ipcRenderer.invoke('data:getCached'),
   syncLiveData: (lang, rankTier) => ipcRenderer.invoke('data:syncLive', lang, rankTier),
+  scanScreenOcr: () => ipcRenderer.invoke('ocr:scanScreen'),
 
   getLcuStatus: () => ipcRenderer.invoke('lcu:getStatus'),
   getLcuMatchHistory: () => ipcRenderer.invoke('lcu:getMatchHistory'),
@@ -141,6 +149,16 @@ const api: TacticianBridge = {
     const handler = (_e: Electron.IpcRendererEvent, state: UpdateState) => cb(state);
     ipcRenderer.on('event:updateStateChanged', handler);
     return () => ipcRenderer.removeListener('event:updateStateChanged', handler);
+  },
+  onDatasetChanged: (cb) => {
+    const handler = (_e: Electron.IpcRendererEvent, live: Partial<LiveDataState>) => cb(live);
+    ipcRenderer.on('event:datasetChanged', handler);
+    return () => ipcRenderer.removeListener('event:datasetChanged', handler);
+  },
+  onScreenScanResult: (cb) => {
+    const handler = (_e: Electron.IpcRendererEvent, result: ScreenScanResult) => cb(result);
+    ipcRenderer.on('event:screenScanResult', handler);
+    return () => ipcRenderer.removeListener('event:screenScanResult', handler);
   }
 };
 

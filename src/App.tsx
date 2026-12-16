@@ -83,32 +83,35 @@ export const App: React.FC = () => {
   useEffect(() => {
     let mounted = true;
     const bootstrap = async () => {
-      const [s, cComps, shared, lcu, ovVis, upd] = await Promise.all([
+      const [s, cComps, shared, lcu, ovVis, upd, cachedLive] = await Promise.all([
         bridge.getSettings(),
         bridge.getCustomComps(),
         bridge.getSharedState(),
         bridge.getLcuStatus(),
         bridge.isOverlayVisible(),
-        bridge.getUpdateState()
+        bridge.getUpdateState(),
+        bridge.getCachedLiveData()
       ]);
       if (!mounted) return;
       setSettings(s);
       setCustomComps(cComps);
-      // Only restore pinnedComp if its champions still exist in current Set 19 dataset
-      const validIds = new Set(BUILTIN_DATASET.champions.map((c) => c.id));
-      if (shared.pinnedComp && shared.pinnedComp.units.some((u) => validIds.has(u.championId))) {
+      if (cachedLive) {
+        applyLiveDataset(cachedLive, s.language);
+      }
+      if (shared.pinnedComp) {
         setPinnedComp(shared.pinnedComp);
       } else {
         setPinnedComp(BUILTIN_DATASET.comps[0]);
-        void bridge.setPinnedComp(BUILTIN_DATASET.comps[0]);
       }
       setTrackedUnits(shared.trackedUnits || {});
       setPlayerLevel(shared.playerLevel || 7);
       setLcuStatus(lcu);
       setOverlayVisible(ovVis);
       setUpdateState(upd);
-      // Automatically sync latest live MetaTFT + Riot Data Dragon Set data on startup
-      void syncWithDDragon(s.language, s.metaRankTier);
+      // Only main window triggers fresh live network sync on startup (broadcasts to Overlay automatically!)
+      if (!isOverlayRoute) {
+        void syncWithDDragon(s.language, s.metaRankTier);
+      }
     };
     void bootstrap();
 
@@ -124,6 +127,7 @@ export const App: React.FC = () => {
     });
     const offOv = bridge.onOverlayVisibilityChanged((vis) => setOverlayVisible(vis));
     const offUpd = bridge.onUpdateStateChanged((st) => setUpdateState(st));
+    const offData = bridge.onDatasetChanged((live) => applyLiveDataset(live, settings.language));
 
     return () => {
       mounted = false;
@@ -133,6 +137,7 @@ export const App: React.FC = () => {
       offNav();
       offOv();
       offUpd();
+      offData();
     };
   }, []);
 
@@ -165,6 +170,108 @@ export const App: React.FC = () => {
     await bridge.updateTrackedUnits(tracked, lv);
   };
 
+  const applyLiveDataset = (live: Partial<LiveDataState>, targetLang: AppSettings['language']) => {
+    if (!live || !live.champions || live.champions.length === 0) return;
+    const builtinItemByApi = new Map(BUILTIN_DATASET.items.map((it) => [it.apiName.toLowerCase(), it]));
+    const builtinIdToApi = new Map(BUILTIN_DATASET.items.map((it) => [it.id, it.apiName.toLowerCase()]));
+    const builtinChampByApi = new Map(BUILTIN_DATASET.champions.map((c) => [c.apiName.toLowerCase(), c]));
+    const builtinChampIdToApi = new Map(BUILTIN_DATASET.champions.map((c) => [c.id, c.apiName.toLowerCase()]));
+
+    const mergedItems = (live.items || []).map((li) => {
+      const cur = builtinItemByApi.get(li.apiName.toLowerCase());
+      if (!cur) return li;
+      return {
+        ...cur,
+        id: li.id,
+        name: li.name || cur.name,
+        nameVi: targetLang === 'vi' ? li.nameVi || cur.nameVi : cur.name,
+        icon: li.icon || cur.icon,
+        tier: li.tier || cur.tier,
+        avgPlace: li.avgPlace ?? cur.avgPlace,
+        top4Rate: li.top4Rate ?? cur.top4Rate,
+        winRate: li.winRate ?? cur.winRate,
+        description: li.description || cur.description,
+        descriptionVi: li.descriptionVi || cur.descriptionVi,
+        composition:
+          li.composition ||
+          (cur.composition
+            ? ([
+                builtinIdToApi.get(cur.composition[0]) || cur.composition[0],
+                builtinIdToApi.get(cur.composition[1]) || cur.composition[1]
+              ] as [string, string])
+            : undefined),
+        bestHolders:
+          li.bestHolders && li.bestHolders.length > 0
+            ? li.bestHolders
+            : cur.bestHolders?.map((cid) => builtinChampIdToApi.get(cid) || cid)
+      };
+    });
+
+    const mergedChamps = live.champions.map((lc) => {
+      const cur = builtinChampByApi.get(lc.apiName.toLowerCase());
+      return {
+        ...lc,
+        bisItems:
+          lc.bisItems.length > 0
+            ? lc.bisItems
+            : (cur?.bisItems || []).map((iid) => builtinIdToApi.get(iid) || iid),
+        altItems:
+          lc.altItems.length > 0
+            ? lc.altItems
+            : (cur?.altItems || []).map((iid) => builtinIdToApi.get(iid) || iid),
+        bestArtifacts: (cur?.bestArtifacts || []).map((aid) => builtinIdToApi.get(aid) || aid)
+      };
+    });
+    const mergedChampMap = new Map(mergedChamps.map((c) => [c.id, c]));
+
+    const finalComps =
+      live.comps && live.comps.length > 0
+        ? live.comps.map((comp) => {
+            const artSet = new Set<string>(comp.coreArtifacts);
+            for (const u of comp.units) {
+              const ch = mergedChampMap.get(u.championId);
+              for (const aid of ch?.bestArtifacts || []) {
+                artSet.add(aid);
+              }
+            }
+            return {
+              ...comp,
+              coreArtifacts: [...artSet].slice(0, 4)
+            };
+          })
+        : BUILTIN_DATASET.comps;
+
+    const finalAugments =
+      live.augments && live.augments.length > 0 ? live.augments : BUILTIN_DATASET.augments;
+
+    setDataset((prev) => ({
+      ...prev,
+      source: live.source || 'metatft-live',
+      setNumber: live.setNumber || 19,
+      setName: live.setName || prev.setName,
+      patch: live.patch || prev.patch,
+      ddragonVersion: live.ddragonVersion,
+      metaUpdatedAt: live.metaUpdatedAt || Date.now(),
+      gamesAnalyzed: live.gamesAnalyzed,
+      rankFilterLabel: live.rankFilterLabel,
+      lastUpdated: Date.now(),
+      champions: mergedChamps,
+      traits: live.traits && live.traits.length > 0 ? live.traits : prev.traits,
+      traitStats: live.traitStats || prev.traitStats,
+      items: mergedItems.length > 0 ? mergedItems : prev.items,
+      augments: finalAugments,
+      comps: finalComps
+    }));
+
+    if (finalComps.length > 0) {
+      setPinnedComp((prevPin) => {
+        if (!prevPin) return finalComps[0];
+        const stillValid = prevPin.units.some((u) => mergedChampMap.has(u.championId));
+        return stillValid ? prevPin : finalComps[0];
+      });
+    }
+  };
+
   const syncWithDDragon = async (
     targetLang: AppSettings['language'],
     targetRank: AppSettings['metaRankTier'] = settings.metaRankTier
@@ -172,110 +279,8 @@ export const App: React.FC = () => {
     setSyncing(true);
     try {
       const live = await bridge.syncLiveData(targetLang, targetRank);
-      if (live && live.champions && live.champions.length > 0) {
-        // Index curated Set 19 items by apiName.toLowerCase() to preserve rich Vietnamese descriptions, recipes, tiers & synergyTags
-        const builtinItemByApi = new Map(BUILTIN_DATASET.items.map((it) => [it.apiName.toLowerCase(), it]));
-        const builtinIdToApi = new Map(BUILTIN_DATASET.items.map((it) => [it.id, it.apiName.toLowerCase()]));
-        const builtinChampByApi = new Map(BUILTIN_DATASET.champions.map((c) => [c.apiName.toLowerCase(), c]));
-        const builtinChampIdToApi = new Map(BUILTIN_DATASET.champions.map((c) => [c.id, c.apiName.toLowerCase()]));
-
-        // Build enriched live items: ALWAYS prioritize real-time MetaTFT avgPlace/top4/win/tier/bestHolders!
-        const mergedItems = (live.items || []).map((li) => {
-          const cur = builtinItemByApi.get(li.apiName.toLowerCase());
-          if (!cur) return li;
-          return {
-            ...cur,
-            id: li.id,
-            name: li.name || cur.name,
-            nameVi: targetLang === 'vi' ? li.nameVi || cur.nameVi : cur.name,
-            icon: li.icon || cur.icon,
-            tier: li.tier || cur.tier,
-            avgPlace: li.avgPlace ?? cur.avgPlace,
-            top4Rate: li.top4Rate ?? cur.top4Rate,
-            winRate: li.winRate ?? cur.winRate,
-            description: li.description || cur.description,
-            descriptionVi: li.descriptionVi || cur.descriptionVi,
-            composition:
-              li.composition ||
-              (cur.composition
-                ? ([
-                    builtinIdToApi.get(cur.composition[0]) || cur.composition[0],
-                    builtinIdToApi.get(cur.composition[1]) || cur.composition[1]
-                  ] as [string, string])
-                : undefined),
-            bestHolders:
-              li.bestHolders && li.bestHolders.length > 0
-                ? li.bestHolders
-                : cur.bestHolders?.map((cid) => builtinChampIdToApi.get(cid) || cid)
-          };
-        });
-
-        // Build enriched live champions using canonical apiName.toLowerCase() IDs
-        const mergedChamps = live.champions.map((lc) => {
-          const cur = builtinChampByApi.get(lc.apiName.toLowerCase());
-          return {
-            ...lc,
-            bisItems:
-              lc.bisItems.length > 0
-                ? lc.bisItems
-                : (cur?.bisItems || []).map((iid) => builtinIdToApi.get(iid) || iid),
-            altItems:
-              lc.altItems.length > 0
-                ? lc.altItems
-                : (cur?.altItems || []).map((iid) => builtinIdToApi.get(iid) || iid),
-            bestArtifacts: (cur?.bestArtifacts || []).map((aid) => builtinIdToApi.get(aid) || aid)
-          };
-        });
-        const mergedChampMap = new Map(mergedChamps.map((c) => [c.id, c]));
-
-        // Merge live MetaTFT comps (if available) and auto-populate coreArtifacts from carries for Smart Matcher
-        const finalComps =
-          live.comps && live.comps.length > 0
-            ? live.comps.map((comp) => {
-                const artSet = new Set<string>(comp.coreArtifacts);
-                for (const u of comp.units) {
-                  const ch = mergedChampMap.get(u.championId);
-                  for (const aid of ch?.bestArtifacts || []) {
-                    artSet.add(aid);
-                  }
-                }
-                return {
-                  ...comp,
-                  coreArtifacts: [...artSet].slice(0, 4)
-                };
-              })
-            : BUILTIN_DATASET.comps;
-
-        const finalAugments =
-          live.augments && live.augments.length > 0 ? live.augments : BUILTIN_DATASET.augments;
-
-        setDataset((prev) => ({
-          ...prev,
-          source: live.source || 'metatft-live',
-          setNumber: live.setNumber || 19,
-          setName: live.setName || prev.setName,
-          patch: live.patch || prev.patch,
-          ddragonVersion: live.ddragonVersion,
-          metaUpdatedAt: live.metaUpdatedAt || Date.now(),
-          gamesAnalyzed: live.gamesAnalyzed,
-          rankFilterLabel: live.rankFilterLabel,
-          lastUpdated: Date.now(),
-          champions: mergedChamps,
-          traits: live.traits && live.traits.length > 0 ? live.traits : prev.traits,
-          traitStats: live.traitStats || prev.traitStats,
-          items: mergedItems.length > 0 ? mergedItems : prev.items,
-          augments: finalAugments,
-          comps: finalComps
-        }));
-
-        // Update pinned comp to newest Set comp if pinned comp no longer exists in live roster
-        if (finalComps.length > 0) {
-          setPinnedComp((prevPin) => {
-            if (!prevPin) return finalComps[0];
-            const stillValid = prevPin.units.some((u) => mergedChampMap.has(u.championId));
-            return stillValid ? prevPin : finalComps[0];
-          });
-        }
+      if (live) {
+        applyLiveDataset(live, targetLang);
       }
     } finally {
       setSyncing(false);
@@ -293,10 +298,18 @@ export const App: React.FC = () => {
         settings={settings}
         champions={dataset.champions}
         items={dataset.items}
+        traits={dataset.traits}
+        augments={dataset.augments}
+        comps={allComps}
+        patch={dataset.patch}
         pinnedComp={pinnedComp}
         trackedUnits={trackedUnits}
         playerLevel={playerLevel}
         onUpdateTracked={handleUpdateTracked}
+        onPinComp={async (comp) => {
+          setPinnedComp(comp);
+          await bridge.setPinnedComp(comp);
+        }}
       />
     );
   }

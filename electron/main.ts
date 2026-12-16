@@ -11,6 +11,7 @@ import {
   Tray
 } from 'electron';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type {
   AppSettings,
@@ -24,6 +25,9 @@ import { DEFAULT_SETTINGS } from '../src/types/tft';
 import { LcuMonitor } from './lcu';
 import { syncCommunityDragon } from './cdragon';
 import { AppAutoUpdater } from './updater';
+import { ocrImageFileWithWindowsOcr } from './ocr';
+import type { ScreenScanResult } from './ocr';
+import type { LiveDataState } from '../src/types/tft';
 
 interface PersistedStore {
   settings: AppSettings;
@@ -41,6 +45,9 @@ let mainWindow: BrowserWindow | null = null;
 let overlayWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let isQuitting = false;
+let latestLiveDataset: Partial<LiveDataState> | null = null;
+let lastLcuPhase: string | undefined;
+let topmostTimer: NodeJS.Timeout | null = null;
 
 let store: PersistedStore = {
   settings: { ...DEFAULT_SETTINGS },
@@ -105,6 +112,16 @@ function broadcast(channel: string, ...args: unknown[]): void {
 
 const lcuMonitor = new LcuMonitor((status) => {
   broadcast('event:lcuStatusChanged', status);
+  // Automatically show Overlay when entering an active TFT match!
+  if (
+    store.settings.overlayWindowMode &&
+    status.connected &&
+    status.phase === 'InProgress' &&
+    lastLcuPhase !== 'InProgress'
+  ) {
+    toggleOverlayWindow(true);
+  }
+  lastLcuPhase = status.phase;
 });
 
 const appUpdater = new AppAutoUpdater(
@@ -257,6 +274,64 @@ function registerGlobalHotkeys(): void {
     }
     broadcast('event:settingsChanged', store.settings);
   });
+
+  tryRegister(s.hotkeyScanScreen, () => {
+    void triggerScreenScanAndShowOverlay();
+  });
+}
+
+async function captureAndScanScreen(): Promise<ScreenScanResult> {
+  const started = Date.now();
+  const wasVisible = Boolean(overlayWindow && !overlayWindow.isDestroyed() && overlayWindow.isVisible());
+  if (wasVisible && overlayWindow) {
+    overlayWindow.setOpacity(0);
+    await new Promise((r) => setTimeout(r, 60));
+  }
+
+  let imgPath = '';
+  try {
+    const primary = screen.getPrimaryDisplay();
+    const scale = primary.scaleFactor || 1;
+    const width = Math.min(1920, Math.round(primary.size.width * scale));
+    const height = Math.min(1080, Math.round(primary.size.height * scale));
+    const sources = await desktopCapturer.getSources({
+      types: ['screen'],
+      thumbnailSize: { width, height }
+    });
+    const src = sources[0];
+    if (!src) {
+      return { ok: false, lines: [], durationMs: Date.now() - started, error: 'NO_SCREEN_SOURCE' };
+    }
+    imgPath = path.join(os.tmpdir(), `tactician_ocr_${Date.now()}.png`);
+    fs.writeFileSync(imgPath, src.thumbnail.toPNG());
+    return await ocrImageFileWithWindowsOcr(imgPath);
+  } catch (err) {
+    return {
+      ok: false,
+      lines: [],
+      durationMs: Date.now() - started,
+      error: err instanceof Error ? err.message : 'CAPTURE_FAILED'
+    };
+  } finally {
+    if (overlayWindow && !overlayWindow.isDestroyed()) {
+      overlayWindow.setOpacity(1);
+    }
+    if (imgPath) {
+      try {
+        if (fs.existsSync(imgPath)) fs.unlinkSync(imgPath);
+      } catch {
+        // Ignore cleanup error
+      }
+    }
+  }
+}
+
+async function triggerScreenScanAndShowOverlay(): Promise<void> {
+  const result = await captureAndScanScreen();
+  toggleOverlayWindow(true);
+  if (overlayWindow && !overlayWindow.isDestroyed()) {
+    overlayWindow.webContents.send('event:screenScanResult', result);
+  }
 }
 
 function createTray(): void {
@@ -416,10 +491,23 @@ function registerIpcHandlers(): void {
     });
   });
 
-  // Live MetaTFT + Riot Data Dragon Sync
+  // Live MetaTFT + Riot Data Dragon Sync (shared immediately with both Main & Overlay!)
+  ipcMain.handle('data:getCached', () => latestLiveDataset);
   ipcMain.handle('data:syncLive', async (_e, lang: Language, rankTier?: 'diamond_plus' | 'all') => {
-    return syncCommunityDragon(lang, app.getPath('userData'), rankTier || store.settings.metaRankTier || 'diamond_plus');
+    const res = await syncCommunityDragon(
+      lang,
+      app.getPath('userData'),
+      rankTier || store.settings.metaRankTier || 'all'
+    );
+    if (res) {
+      latestLiveDataset = res;
+      broadcast('event:datasetChanged', res);
+    }
+    return res;
   });
+
+  // Safe Windows Screen OCR Scanner (Augment / Artifact / Shop Advisor)
+  ipcMain.handle('ocr:scanScreen', async () => captureAndScanScreen());
 
   // LCU API
   ipcMain.handle('lcu:getStatus', () => lcuMonitor.getStatus());
@@ -511,9 +599,17 @@ if (!gotSingleInstanceLock) {
     applySettingsSideEffects(store.settings);
     appUpdater.init(store.settings);
     lcuMonitor.start();
+
+    // Reinforce Overlay always-on-top over Borderless TFT window every 2.5s when visible
+    topmostTimer = setInterval(() => {
+      if (overlayWindow && !overlayWindow.isDestroyed() && overlayWindow.isVisible()) {
+        overlayWindow.setAlwaysOnTop(true, 'screen-saver');
+      }
+    }, 2500);
   });
 
   app.on('will-quit', () => {
+    if (topmostTimer) clearInterval(topmostTimer);
     globalShortcut.unregisterAll();
     lcuMonitor.stop();
   });

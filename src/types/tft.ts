@@ -157,6 +157,7 @@ export interface AppSettings {
   hotkeyShowMain: string;
   hotkeyArtifactMatcher: string;
   hotkeyToggleLock: string;
+  hotkeyScanScreen: string;
   // Auto-Update via GitHub Releases
   autoCheckUpdates: boolean;
   autoDownloadUpdates: boolean;
@@ -190,6 +191,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   hotkeyShowMain: 'CommandOrControl+`',
   hotkeyArtifactMatcher: 'Alt+F6',
   hotkeyToggleLock: 'Alt+L',
+  hotkeyScanScreen: 'Alt+S',
   autoCheckUpdates: true,
   autoDownloadUpdates: true,
   updateRepo: 'dinhnguyen300124/tactician-studio',

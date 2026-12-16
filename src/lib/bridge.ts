@@ -12,6 +12,15 @@ import type {
 } from '../types/tft';
 import { DEFAULT_SETTINGS } from '../types/tft';
 
+import type { OcrLineBox } from '../data/advisor';
+
+export interface ScreenScanResult {
+  ok: boolean;
+  lines: OcrLineBox[];
+  durationMs: number;
+  error?: string;
+}
+
 export interface TacticianApi {
   minimizeMain: () => Promise<void>;
   maximizeMain: () => Promise<void>;
@@ -34,7 +43,9 @@ export interface TacticianApi {
   }>;
   setPinnedComp: (comp: TeamComp | null) => Promise<void>;
   updateTrackedUnits: (tracked: Record<string, TrackedUnitState>, playerLevel: number) => Promise<void>;
+  getCachedLiveData: () => Promise<Partial<LiveDataState> | null>;
   syncLiveData: (lang: Language, rankTier?: 'diamond_plus' | 'all') => Promise<Partial<LiveDataState> | null>;
+  scanScreenOcr: () => Promise<ScreenScanResult>;
   getLcuStatus: () => Promise<LcuStatus>;
   getLcuMatchHistory: () => Promise<{ matches: LcuMatchRecord[]; error?: string }>;
   getUpdateState: () => Promise<UpdateState>;
@@ -59,6 +70,8 @@ export interface TacticianApi {
   onNavigateTab: (cb: (tab: string) => void) => () => void;
   onOverlayVisibilityChanged: (cb: (visible: boolean) => void) => () => void;
   onUpdateStateChanged: (cb: (state: UpdateState) => void) => () => void;
+  onDatasetChanged: (cb: (live: Partial<LiveDataState>) => void) => () => void;
+  onScreenScanResult: (cb: (result: ScreenScanResult) => void) => () => void;
 }
 
 declare global {
@@ -137,7 +150,9 @@ const webFallback: TacticianApi = {
     const cur = await webFallback.getSharedState();
     localStorage.setItem(LS_SHARED, JSON.stringify({ ...cur, trackedUnits: tracked, playerLevel }));
   },
+  getCachedLiveData: async () => null,
   syncLiveData: async (_lang, _rankTier) => null,
+  scanScreenOcr: async () => ({ ok: false, lines: [], durationMs: 0, error: 'BROWSER_MODE' }),
   getLcuStatus: async () => ({ connected: false, autoAcceptCount: 0 }),
   getLcuMatchHistory: async () => ({ matches: [], error: 'BROWSER_MODE' }),
   getUpdateState: async () => ({
@@ -170,7 +185,9 @@ const webFallback: TacticianApi = {
   onLcuStatusChanged: () => () => {},
   onNavigateTab: () => () => {},
   onOverlayVisibilityChanged: () => () => {},
-  onUpdateStateChanged: () => () => {}
+  onUpdateStateChanged: () => () => {},
+  onDatasetChanged: () => () => {},
+  onScreenScanResult: () => () => {}
 };
 
 export const bridge: TacticianApi = typeof window !== 'undefined' && window.tactician ? window.tactician : webFallback;

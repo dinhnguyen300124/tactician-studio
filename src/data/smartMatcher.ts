@@ -189,12 +189,14 @@ export function matchCompsSmart(params: {
         }
       }
 
-      // 4. Emblem trait overlap
-      if (item.category === 'emblem' && item.synergyTags?.length) {
-        const traitTag = item.synergyTags[0];
-        const hasTraitUnits = compUnits.filter((x) => x.champ.traits.includes(traitTag)).length;
+      // 4. Emblem trait overlap (supports both short trait tags & live MetaTFT apiName traits)
+      if (item.category === 'emblem') {
+        const traitTag = item.synergyTags?.[0] || item.apiName.replace(/_Emblem$/i, '').toLowerCase();
+        const hasTraitUnits = compUnits.filter(
+          (x) => x.champ.traits.includes(traitTag) || x.champ.traits.some((tr) => tr.includes(traitTag))
+        ).length;
         if (hasTraitUnits >= 2) {
-          rawPoints += weight * 0.72;
+          rawPoints += weight * 0.85;
           matchedCount++;
           reasons.push(
             lang === 'vi'
@@ -227,23 +229,27 @@ export function matchCompsSmart(params: {
       const weight = 28;
       maxPoints += weight;
 
+      const augText = `${aug.nameVi} ${aug.name} ${aug.descriptionVi}`.toLowerCase();
       if (comp.coreAugments.includes(augId)) {
         rawPoints += weight;
         matchedCount++;
         reasons.push(lang === 'vi' ? `Lõi cực chuẩn cho bài: ${augLabel}` : `Core Augment match: ${augLabel}`);
       } else if (
-        aug.tags.includes('Reroll') &&
+        (aug.tags.some((tg) => /reroll|3-star/i.test(tg)) || /đổi cửa hàng|reroll|vé kim cương|pandora/i.test(augText)) &&
         (comp.playstyle === 'Slow Roll 6' || comp.playstyle === 'Slow Roll 7' || comp.playstyle === 'Hyper Roll 5')
       ) {
-        rawPoints += weight * 0.85;
+        rawPoints += weight * 0.88;
         matchedCount++;
         reasons.push(lang === 'vi' ? `${augLabel} tối ưu lối chơi ${comp.playstyle}` : `${augLabel} fits ${comp.playstyle}`);
-      } else if (aug.tags.includes('Fast 9') && (comp.playstyle === 'Fast 8' || comp.playstyle === 'Fast 9')) {
-        rawPoints += weight * 0.75;
+      } else if (
+        (aug.tags.some((tg) => /econ|fast/i.test(tg)) || /kinh nghiệm|vàng|lợi tức|cấp độ/i.test(augText)) &&
+        (comp.playstyle === 'Fast 8' || comp.playstyle === 'Fast 9')
+      ) {
+        rawPoints += weight * 0.82;
         matchedCount++;
         reasons.push(lang === 'vi' ? `${augLabel} giúp đẩy cấp ${comp.playstyle}` : `${augLabel} accelerates ${comp.playstyle}`);
-      } else if (aug.tags.includes('Flex') || aug.tags.includes('Combat') || aug.tags.includes('Artifact')) {
-        rawPoints += weight * 0.55;
+      } else if (aug.tags.some((tg) => /flex|combat|artifact|item/i.test(tg))) {
+        rawPoints += weight * 0.62;
       }
     }
 

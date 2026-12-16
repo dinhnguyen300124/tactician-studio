@@ -1,0 +1,470 @@
+import type {
+  Language,
+  TeamComp,
+  TftAugment,
+  TftChampion,
+  TftItem,
+  TftTrait,
+  Tier
+} from '../types/tft';
+
+export interface OcrLineBox {
+  text: string;
+  xRatio: number;
+  yRatio: number;
+}
+
+export interface AdvisorOption {
+  kind: 'augment' | 'item';
+  id: string;
+  name: string;
+  nameVi: string;
+  tier: Tier;
+  avgPlace?: number;
+  top4Rate?: number;
+  winRate?: number;
+  rarity?: 'silver' | 'gold' | 'prismatic';
+  category?: TftItem['category'];
+  icon?: string;
+  description: string;
+  pinnedSynergyScore: number; // 0..100 how well it fits the pinned comp
+  pinnedReason: string;
+  bestComps: Array<{
+    comp: TeamComp;
+    score: number;
+    holderName?: string;
+    reason: string;
+  }>;
+  overallScore: number; // combined power + pinned synergy score used to pick #1 BEST
+  isRecommendedPick?: boolean;
+}
+
+export interface ShopMatchHit {
+  champion: TftChampion;
+  inPinnedComp: boolean;
+  marked3Star: boolean;
+  xRatio: number;
+}
+
+export function normalizeVi(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/đ/g, 'd')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function tokenSimilarity(a: string, b: string): number {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  if (a.includes(b) || b.includes(a)) {
+    const ratio = Math.min(a.length, b.length) / Math.max(a.length, b.length);
+    return Math.max(0.76, ratio);
+  }
+  const ta = a.split(' ').filter((w) => w.length >= 2);
+  const tb = b.split(' ').filter((w) => w.length >= 2);
+  if (ta.length === 0 || tb.length === 0) return 0;
+  let hits = 0;
+  for (const w of tb) {
+    if (ta.some((x) => x === w || (w.length >= 4 && (x.includes(w) || w.includes(x))))) {
+      hits++;
+    }
+  }
+  return (2 * hits) / (ta.length + tb.length);
+}
+
+function scoreSingleOptionForComp(params: {
+  kind: 'augment' | 'item';
+  item?: TftItem;
+  augment?: TftAugment;
+  comp: TeamComp;
+  champMap: Map<string, TftChampion>;
+  traitMap: Map<string, TftTrait>;
+  lang: Language;
+}): { score: number; holderName?: string; reason: string } {
+  const { kind, item, augment, comp, champMap, traitMap, lang } = params;
+  const units = comp.units
+    .map((u) => ({ u, ch: champMap.get(u.championId) }))
+    .filter((x): x is { u: typeof x.u; ch: TftChampion } => Boolean(x.ch));
+  const compTraitIds = new Set(units.flatMap((x) => x.ch.traits));
+  const compTraitNamesNorm = [...compTraitIds].map((tid) =>
+    normalizeVi(traitMap.get(tid)?.nameVi || traitMap.get(tid)?.name || tid)
+  );
+  const compItems = new Set(comp.units.flatMap((u) => u.items));
+
+  const metaBonus = comp.tier === 'S' ? 12 : comp.tier === 'A' ? 7 : 3;
+
+  if (kind === 'item' && item) {
+    // 1. Exact item in comp's live BIS builds
+    if (compItems.has(item.id)) {
+      const owner = units.find((x) => x.u.items.includes(item.id));
+      return {
+        score: Math.min(99, 86 + metaBonus),
+        holderName: owner?.ch.name,
+        reason: lang === 'vi' ? `Đồ chuẩn BIS cho ${owner?.ch.name || 'chủ lực'}` : `Exact BIS on ${owner?.ch.name || 'carry'}`
+      };
+    }
+
+    // 2. Emblem matches a trait in this comp
+    if (item.category === 'emblem') {
+      const embNorm = normalizeVi(item.nameVi || item.name);
+      const matchedTrait = compTraitNamesNorm.find((tn) => tn.length >= 3 && embNorm.includes(tn));
+      const directTag = item.synergyTags?.some((tg) => compTraitIds.has(tg));
+      if (matchedTrait || directTag || comp.coreEmblems.includes(item.id)) {
+        return {
+          score: Math.min(99, 88 + metaBonus),
+          reason: lang === 'vi' ? 'Kích mốc Tộc/Hệ chủ lực cực mạnh' : 'Unlocks core trait breakpoint'
+        };
+      }
+      return {
+        score: 30 + metaBonus,
+        reason: lang === 'vi' ? 'Không trùng Tộc/Hệ chính' : 'Off-trait emblem'
+      };
+    }
+
+    // 3. Best holder (from MetaTFT live holder frequency or curated bestHolders) is in comp
+    const holder = units.find((x) => item.bestHolders?.includes(x.ch.id) && x.u.isCarry) ||
+      units.find((x) => item.bestHolders?.includes(x.ch.id));
+    if (holder) {
+      return {
+        score: Math.min(98, (holder.u.isCarry ? 84 : 72) + metaBonus),
+        holderName: holder.ch.name,
+        reason:
+          lang === 'vi'
+            ? `${holder.ch.name} cầm trang bị này cực khỏe`
+            : `Strong holder: ${holder.ch.name}`
+      };
+    }
+
+    // 4. Core artifact match
+    if (comp.coreArtifacts.includes(item.id)) {
+      const carry = units.find((x) => x.u.isCarry) || units[0];
+      return {
+        score: Math.min(97, 82 + metaBonus),
+        holderName: carry?.ch.name,
+        reason: lang === 'vi' ? 'Tạo Tác đột biến sức mạnh bài này' : 'Core spike Artifact'
+      };
+    }
+
+    // 5. Role / synergy tags heuristic
+    const tags = item.synergyTags || [];
+    const matchedUnit = units.find((x) => {
+      if (tags.includes('Tank') && x.ch.role === 'Tank') return true;
+      if ((tags.includes('AD') || tags.includes('AS')) && x.ch.role === 'AD Carry') return true;
+      if ((tags.includes('AP') || tags.includes('Mana')) && x.ch.role === 'AP Carry') return true;
+      if (tags.includes('Fighter') && x.ch.role === 'Fighter') return true;
+      return false;
+    });
+    if (matchedUnit) {
+      return {
+        score: 62 + metaBonus,
+        holderName: matchedUnit.ch.name,
+        reason: lang === 'vi' ? `Hợp vai trò của ${matchedUnit.ch.name}` : `Fits ${matchedUnit.ch.name}'s role`
+      };
+    }
+
+    return {
+      score: 42 + metaBonus,
+      reason: lang === 'vi' ? 'Dùng linh hoạt cho đội hình' : 'Flexible slam'
+    };
+  }
+
+  if (kind === 'augment' && augment) {
+    const augText = normalizeVi(`${augment.nameVi} ${augment.name} ${augment.descriptionVi}`);
+    const tags = augment.tags.map((t) => t.toLowerCase());
+
+    // 1. Trait-specific crest / crown / augment
+    const traitHit = compTraitNamesNorm.find((tn) => tn.length >= 3 && augText.includes(tn));
+    if (traitHit) {
+      return {
+        score: Math.min(99, 88 + metaBonus),
+        reason: lang === 'vi' ? 'Hỗ trợ trực tiếp Tộc/Hệ chính của bài' : 'Direct trait synergy'
+      };
+    }
+
+    // 2. Playstyle match (Reroll vs Fast 8/9 Econ)
+    const isRerollComp =
+      comp.playstyle === 'Slow Roll 6' || comp.playstyle === 'Slow Roll 7' || comp.playstyle === 'Hyper Roll 5';
+    const isFastComp = comp.playstyle === 'Fast 8' || comp.playstyle === 'Fast 9';
+    const isRerollAug =
+      tags.some((t) => t.includes('reroll') || t.includes('3-star')) ||
+      /doi cua hang|reroll|ve kim cuong|pandora|sao chep|2 vang|1 vang|cap 6/.test(augText);
+    const isEconAug =
+      tags.some((t) => t.includes('econ') || t.includes('fast')) ||
+      /vang|kinh nghiem|cap do|loi tuc|quy phong ho|xp/.test(augText);
+    const isArtifactAug =
+      tags.some((t) => t.includes('artifact') || t.includes('radiant')) ||
+      /tao tac|lo ren|anh sang/.test(augText);
+
+    if (isRerollComp && isRerollAug) {
+      return {
+        score: Math.min(96, 82 + metaBonus),
+        reason: lang === 'vi' ? `Siêu hợp lối chơi ${comp.playstyle} dát vàng 3★` : `Ideal for ${comp.playstyle} 3★ reroll`
+      };
+    }
+    if (isFastComp && isEconAug) {
+      return {
+        score: Math.min(95, 80 + metaBonus),
+        reason: lang === 'vi' ? `Đẩy nhanh kinh tế lên ${comp.playstyle}` : `Accelerates ${comp.playstyle} econ`
+      };
+    }
+    if (isArtifactAug) {
+      return {
+        score: Math.min(92, 76 + metaBonus),
+        reason: lang === 'vi' ? 'Bổ sung trang bị đột biến sức mạnh' : 'High-value Artifact/Radiant spike'
+      };
+    }
+
+    // Combat / Items flex augments fit well everywhere
+    return {
+      score: Math.min(86, 66 + metaBonus),
+      reason: lang === 'vi' ? 'Lõi giao tranh / linh hoạt đa dụng' : 'Strong universal combat/flex augment'
+    };
+  }
+
+  return { score: 50, reason: '' };
+}
+
+export function evaluateAdvisorOption(params: {
+  kind: 'augment' | 'item';
+  item?: TftItem;
+  augment?: TftAugment;
+  pinnedComp: TeamComp | null;
+  comps: TeamComp[];
+  champions: TftChampion[];
+  traits: TftTrait[];
+  lang: Language;
+}): AdvisorOption {
+  const { kind, item, augment, pinnedComp, comps, champions, traits, lang } = params;
+  const champMap = new Map(champions.map((c) => [c.id, c]));
+  const traitMap = new Map(traits.map((tr) => [tr.id, tr]));
+
+  const rankedComps = comps
+    .map((comp) => {
+      const res = scoreSingleOptionForComp({ kind, item, augment, comp, champMap, traitMap, lang });
+      return { comp, ...res };
+    })
+    .sort((a, b) => b.score - a.score || a.comp.avgPlace - b.comp.avgPlace);
+
+  const pinnedRes = pinnedComp
+    ? scoreSingleOptionForComp({ kind, item, augment, comp: pinnedComp, champMap, traitMap, lang })
+    : { score: rankedComps[0]?.score ?? 65, reason: lang === 'vi' ? 'Chưa ghim đội hình' : 'No pinned comp' };
+
+  const tier: Tier = (kind === 'item' ? item?.tier : augment?.tier) || 'A';
+  const tierBase = tier === 'S' ? 92 : tier === 'A' ? 78 : tier === 'B' ? 64 : 50;
+  const avgBonus =
+    kind === 'item' && item?.avgPlace ? Math.max(-15, Math.min(20, (4.35 - item.avgPlace) * 28)) : 0;
+
+  // Weighted final score: 55% intrinsic meta tier/avg + 45% synergy with pinned comp
+  const overallScore = Math.round((tierBase + avgBonus) * 0.55 + pinnedRes.score * 0.45);
+
+  if (kind === 'item' && item) {
+    return {
+      kind: 'item',
+      id: item.id,
+      name: item.name,
+      nameVi: item.nameVi,
+      tier,
+      avgPlace: item.avgPlace,
+      top4Rate: item.top4Rate,
+      winRate: item.winRate,
+      category: item.category,
+      icon: item.icon,
+      description: lang === 'vi' ? item.descriptionVi : item.description,
+      pinnedSynergyScore: pinnedRes.score,
+      pinnedReason: pinnedRes.reason,
+      bestComps: rankedComps.slice(0, 3),
+      overallScore
+    };
+  }
+
+  const aug = augment!;
+  return {
+    kind: 'augment',
+    id: aug.id,
+    name: aug.name,
+    nameVi: aug.nameVi,
+    tier,
+    rarity: aug.rarity,
+    icon: aug.icon,
+    description: lang === 'vi' ? aug.descriptionVi : aug.description,
+    pinnedSynergyScore: pinnedRes.score,
+    pinnedReason: pinnedRes.reason,
+    bestComps: rankedComps.slice(0, 3),
+    overallScore
+  };
+}
+
+export function matchOcrLinesToGameElements(params: {
+  lines: OcrLineBox[];
+  mode: 'auto' | 'augment' | 'item' | 'shop';
+  augments: TftAugment[];
+  items: TftItem[];
+  champions: TftChampion[];
+  pinnedComp: TeamComp | null;
+  marked3StarIds: Set<string>;
+  comps: TeamComp[];
+  traits: TftTrait[];
+  lang: Language;
+}): {
+  detectedKind: 'augment' | 'item' | 'shop' | 'none';
+  options: AdvisorOption[];
+  shopHits: ShopMatchHit[];
+} {
+  const { lines, mode, augments, items, champions, pinnedComp, marked3StarIds, comps, traits, lang } = params;
+
+  const centerLines = lines.filter((l) => l.yRatio >= 0.14 && l.yRatio <= 0.80 && l.text.trim().length >= 3);
+  const bottomLines = lines.filter((l) => l.yRatio >= 0.76 && l.text.trim().length >= 2);
+
+  // 1. Match Shop Cards at bottom of screen
+  const pinnedUnitIds = new Set((pinnedComp?.units || []).map((u) => u.championId));
+  const shopHits: ShopMatchHit[] = [];
+  const seenShop = new Set<string>();
+
+  for (const line of bottomLines) {
+    const norm = normalizeVi(line.text);
+    if (!norm) continue;
+    let bestChamp: TftChampion | null = null;
+    let bestSim = 0;
+    for (const ch of champions) {
+      const cNorm = normalizeVi(ch.name);
+      if (cNorm.length < 2) continue;
+      const sim =
+        norm === cNorm
+          ? 1
+          : norm.includes(cNorm) && cNorm.length >= 3
+          ? 0.92
+          : tokenSimilarity(norm, cNorm);
+      if (sim > bestSim && sim >= 0.78) {
+        bestSim = sim;
+        bestChamp = ch;
+      }
+    }
+    if (bestChamp && !seenShop.has(`${bestChamp.id}_${Math.round(line.xRatio * 10)}`)) {
+      seenShop.add(`${bestChamp.id}_${Math.round(line.xRatio * 10)}`);
+      shopHits.push({
+        champion: bestChamp,
+        inPinnedComp: pinnedUnitIds.has(bestChamp.id),
+        marked3Star: marked3StarIds.has(bestChamp.id),
+        xRatio: line.xRatio
+      });
+    }
+  }
+  shopHits.sort((a, b) => a.xRatio - b.xRatio);
+
+  if (mode === 'shop') {
+    return { detectedKind: 'shop', options: [], shopHits };
+  }
+
+  // 2. Match Augments in center region
+  const augHits: Array<{ aug: TftAugment; score: number; xRatio: number }> = [];
+  const seenAug = new Set<string>();
+  if (mode === 'auto' || mode === 'augment') {
+    for (const line of centerLines) {
+      const norm = normalizeVi(line.text);
+      if (norm.length < 4) continue;
+      let best: TftAugment | null = null;
+      let bestSim = 0;
+      for (const a of augments) {
+        const s1 = tokenSimilarity(norm, normalizeVi(a.nameVi));
+        const s2 = tokenSimilarity(norm, normalizeVi(a.name));
+        const sim = Math.max(s1, s2);
+        if (sim > bestSim && sim >= 0.72) {
+          bestSim = sim;
+          best = a;
+        }
+      }
+      if (best && !seenAug.has(best.id)) {
+        seenAug.add(best.id);
+        augHits.push({ aug: best, score: bestSim, xRatio: line.xRatio });
+      }
+    }
+  }
+
+  // 3. Match Items (Artifacts / Radiants / Emblems / Craftables) in center region
+  const itemHits: Array<{ item: TftItem; score: number; xRatio: number }> = [];
+  const seenItem = new Set<string>();
+  const selectableItems = items.filter((i) => i.category !== 'component');
+  if (mode === 'auto' || mode === 'item') {
+    for (const line of centerLines) {
+      const norm = normalizeVi(line.text);
+      if (norm.length < 4) continue;
+      let best: TftItem | null = null;
+      let bestSim = 0;
+      for (const it of selectableItems) {
+        const s1 = tokenSimilarity(norm, normalizeVi(it.nameVi));
+        const s2 = tokenSimilarity(norm, normalizeVi(it.name));
+        const sim = Math.max(s1, s2);
+        if (sim > bestSim && sim >= 0.72) {
+          bestSim = sim;
+          best = it;
+        }
+      }
+      if (best && !seenItem.has(best.id)) {
+        seenItem.add(best.id);
+        itemHits.push({ item: best, score: bestSim, xRatio: line.xRatio });
+      }
+    }
+  }
+
+  // Pick whichever category had stronger matches
+  const useItems =
+    mode === 'item' ||
+    (mode === 'auto' && itemHits.length > augHits.length && itemHits.length > 0);
+
+  if (useItems && itemHits.length > 0) {
+    const picked = itemHits
+      .sort((a, b) => a.xRatio - b.xRatio)
+      .slice(0, 4)
+      .map((h) =>
+        evaluateAdvisorOption({
+          kind: 'item',
+          item: h.item,
+          pinnedComp,
+          comps,
+          champions,
+          traits,
+          lang
+        })
+      );
+    markBestPick(picked);
+    return { detectedKind: 'item', options: picked, shopHits };
+  }
+
+  if (augHits.length > 0) {
+    const picked = augHits
+      .sort((a, b) => a.xRatio - b.xRatio)
+      .slice(0, 3)
+      .map((h) =>
+        evaluateAdvisorOption({
+          kind: 'augment',
+          augment: h.aug,
+          pinnedComp,
+          comps,
+          champions,
+          traits,
+          lang
+        })
+      );
+    markBestPick(picked);
+    return { detectedKind: 'augment', options: picked, shopHits };
+  }
+
+  return { detectedKind: shopHits.length > 0 ? 'shop' : 'none', options: [], shopHits };
+}
+
+export function markBestPick(options: AdvisorOption[]): void {
+  if (options.length === 0) return;
+  let bestIdx = 0;
+  for (let i = 1; i < options.length; i++) {
+    if (options[i].overallScore > options[bestIdx].overallScore) {
+      bestIdx = i;
+    }
+  }
+  options.forEach((o, i) => {
+    o.isRecommendedPick = i === bestIdx;
+  });
+}
