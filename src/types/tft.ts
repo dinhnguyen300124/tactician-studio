@@ -4,6 +4,20 @@ export type Tier = 'S' | 'A' | 'B' | 'C';
 
 export type ItemCategory = 'component' | 'craftable' | 'artifact' | 'radiant' | 'emblem' | 'support';
 
+export interface TftTraitStat {
+  id: string;        // e.g. da_juggernaut19_4
+  traitId: string;   // e.g. da_juggernaut19
+  traitName: string;
+  numUnits: number;  // e.g. 4
+  tier: Tier;
+  avgPlace: number;
+  top4Rate: number;
+  winRate: number;
+  pickRate: number;
+  games: number;
+  icon?: string;
+}
+
 export interface TftTrait {
   id: string;
   name: string;
@@ -11,6 +25,11 @@ export interface TftTrait {
   description: string;
   icon?: string;
   breakpoints: number[]; // e.g., [2, 4, 6]
+  tier?: Tier;
+  avgPlace?: number;
+  top4Rate?: number;
+  winRate?: number;
+  pickRate?: number;
 }
 
 export type ChampionCost = 1 | 2 | 3 | 4 | 5 | 7;
@@ -25,6 +44,11 @@ export interface TftChampion {
   icon?: string;
   abilityName: string;
   abilityDesc: string;
+  tier?: Tier;
+  avgPlace?: number;
+  top4Rate?: number;
+  winRate?: number;
+  pickRate?: number;
   stats: {
     hp: number;
     mana: number;
@@ -71,6 +95,7 @@ export interface TftAugment {
   description: string;
   descriptionVi: string;
   icon?: string;
+  rounds?: string[];
   tags: string[];
   recommendedComps?: string[];
 }
@@ -225,6 +250,7 @@ export interface LiveDataState {
   lastUpdated: number;
   champions: TftChampion[];
   traits: TftTrait[];
+  traitStats?: TftTraitStat[];
   items: TftItem[];
   augments: TftAugment[];
   comps: TeamComp[];

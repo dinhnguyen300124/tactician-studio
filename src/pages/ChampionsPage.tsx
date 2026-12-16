@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Dices, Search, Shield, Sparkles, Swords, Zap } from 'lucide-react';
 import { ChampionAvatar, ItemMiniIcon } from '../components/ChampionAvatar';
-import { calculateRollOdds, POOL_SIZE_BY_COST } from '../data/tftRules';
+import { calculateRollOdds, POOL_SIZE_BY_COST, TIER_STYLES } from '../data/tftRules';
 import type { Language, TftChampion, TftItem, TftTrait } from '../types/tft';
 
 interface ChampionsPageProps {
@@ -21,6 +21,7 @@ export const ChampionsPage: React.FC<ChampionsPageProps> = ({
 }) => {
   const [search, setSearch] = useState('');
   const [costFilter, setCostFilter] = useState<number>(0);
+  const [sortBy, setSortBy] = useState<'avg' | 'cost' | 'top4' | 'win'>('avg');
   const [selectedId, setSelectedId] = useState<string>(champions[0]?.id ?? '');
   const [simLevel, setSimLevel] = useState<number>(8);
 
@@ -29,7 +30,7 @@ export const ChampionsPage: React.FC<ChampionsPageProps> = ({
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return champions.filter((c) => {
+    const list = champions.filter((c) => {
       if (costFilter > 0 && c.cost !== costFilter) return false;
       if (!q) return true;
       const inName = c.name.toLowerCase().includes(q);
@@ -43,7 +44,13 @@ export const ChampionsPage: React.FC<ChampionsPageProps> = ({
       });
       return inName || inTrait;
     });
-  }, [champions, search, costFilter, traitMap]);
+    return [...list].sort((a, b) => {
+      if (sortBy === 'cost') return b.cost - a.cost || (a.avgPlace ?? 9) - (b.avgPlace ?? 9);
+      if (sortBy === 'top4') return (b.top4Rate ?? 0) - (a.top4Rate ?? 0);
+      if (sortBy === 'win') return (b.winRate ?? 0) - (a.winRate ?? 0);
+      return (a.avgPlace ?? 9) - (b.avgPlace ?? 9) || b.cost - a.cost;
+    });
+  }, [champions, search, costFilter, sortBy, traitMap]);
 
   const selected = useMemo(
     () => champions.find((c) => c.id === selectedId) || filtered[0] || null,
@@ -70,12 +77,12 @@ export const ChampionsPage: React.FC<ChampionsPageProps> = ({
             />
           </div>
 
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1 flex-wrap">
             {[0, 1, 2, 3, 4, 5, 7].map((cost) => (
               <button
                 key={cost}
                 onClick={() => setCostFilter(cost)}
-                className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                className={`px-2 py-1.5 rounded-lg text-xs font-bold transition-all ${
                   costFilter === cost
                     ? 'bg-rose-500 text-white'
                     : 'bg-card border border-borderSubtle text-slate-300 hover:bg-cardHover'
@@ -84,6 +91,16 @@ export const ChampionsPage: React.FC<ChampionsPageProps> = ({
                 {cost === 0 ? (lang === 'vi' ? 'Tất cả' : 'All') : `${cost}🟡`}
               </button>
             ))}
+            <select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as 'avg' | 'cost' | 'top4' | 'win')}
+              className="bg-canvas border border-borderSubtle rounded-lg px-2 py-1.5 text-xs font-semibold text-slate-200 ml-1"
+            >
+              <option value="avg">{lang === 'vi' ? 'Xếp hạng MetaTFT (TB)' : 'MetaTFT Rank (Avg)'}</option>
+              <option value="top4">{lang === 'vi' ? 'Tỉ lệ Top 4' : 'Top 4 Rate'}</option>
+              <option value="win">{lang === 'vi' ? 'Tỉ lệ thắng' : 'Win Rate'}</option>
+              <option value="cost">{lang === 'vi' ? 'Giá vàng' : 'Gold Cost'}</option>
+            </select>
           </div>
         </div>
 
@@ -92,14 +109,26 @@ export const ChampionsPage: React.FC<ChampionsPageProps> = ({
             <div
               key={ch.id}
               onClick={() => setSelectedId(ch.id)}
-              className={`bg-panel border rounded-xl p-2.5 flex flex-col items-center cursor-pointer transition-all ${
+              className={`relative bg-panel border rounded-xl p-2.5 flex flex-col items-center cursor-pointer transition-all ${
                 selected?.id === ch.id
                   ? 'border-rose-500 bg-rose-500/10'
                   : 'border-borderSubtle hover:border-slate-600 hover:bg-card'
               }`}
             >
+              {ch.tier && (
+                <span
+                  className={`absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded text-[9px] font-black z-10 ${TIER_STYLES[ch.tier]}`}
+                >
+                  {ch.tier}
+                </span>
+              )}
               <ChampionAvatar champion={ch} size="md" showName />
-              <div className="flex flex-wrap justify-center gap-1 mt-1.5">
+              {ch.avgPlace && (
+                <div className="text-[10px] font-bold text-amber-300 mt-0.5">
+                  TB {ch.avgPlace.toFixed(2)}
+                </div>
+              )}
+              <div className="flex flex-wrap justify-center gap-1 mt-1">
                 {ch.traits.slice(0, 2).map((tid) => (
                   <span
                     key={tid}
@@ -146,6 +175,24 @@ export const ChampionsPage: React.FC<ChampionsPageProps> = ({
                 ★ {lang === 'vi' ? 'Theo dõi 3★' : 'Track 3★'}
               </button>
             </div>
+
+            {/* Live MetaTFT Ranking Strip for Selected Champion */}
+            {selected.avgPlace && (
+              <div className="grid grid-cols-3 gap-2 text-center bg-canvas border border-amber-500/30 rounded-xl p-2.5 text-xs">
+                <div>
+                  <div className="text-[10px] text-slate-400">{lang === 'vi' ? 'Hạng TB Live' : 'Live Avg'}</div>
+                  <div className="font-black text-amber-300">{selected.avgPlace.toFixed(2)}</div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-slate-400">Top 4</div>
+                  <div className="font-black text-emerald-400">{selected.top4Rate?.toFixed(1)}%</div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-slate-400">{lang === 'vi' ? 'Tỉ lệ thắng' : 'Win Rate'}</div>
+                  <div className="font-black text-rose-400">{selected.winRate?.toFixed(1)}%</div>
+                </div>
+              </div>
+            )}
 
             {/* Ability */}
             <div className="bg-canvas border border-borderSubtle rounded-lg p-3">

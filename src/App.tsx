@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   CloudDownload,
+  Compass,
   Gem,
   Hammer,
   History,
@@ -30,6 +31,7 @@ import { MatchHistoryPage } from './pages/MatchHistoryPage';
 import { OverlayView } from './pages/OverlayView';
 import { RecorderPage } from './pages/RecorderPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { TraitsPage } from './pages/TraitsPage';
 import type {
   AppSettings,
   LcuStatus,
@@ -44,6 +46,7 @@ type NavTab =
   | 'comps'
   | 'items'
   | 'champions'
+  | 'traits'
   | 'augments'
   | 'builder'
   | 'artifact-matcher'
@@ -176,23 +179,34 @@ export const App: React.FC = () => {
         const builtinChampByApi = new Map(BUILTIN_DATASET.champions.map((c) => [c.apiName.toLowerCase(), c]));
         const builtinChampIdToApi = new Map(BUILTIN_DATASET.champions.map((c) => [c.id, c.apiName.toLowerCase()]));
 
-        // Build enriched live items using canonical apiName.toLowerCase() IDs so MetaTFT live builds match 100%
+        // Build enriched live items: ALWAYS prioritize real-time MetaTFT avgPlace/top4/win/tier/bestHolders!
         const mergedItems = (live.items || []).map((li) => {
           const cur = builtinItemByApi.get(li.apiName.toLowerCase());
           if (!cur) return li;
           return {
             ...cur,
-            id: li.id, // canonical apiName.toLowerCase()
+            id: li.id,
             name: li.name || cur.name,
             nameVi: targetLang === 'vi' ? li.nameVi || cur.nameVi : cur.name,
             icon: li.icon || cur.icon,
-            composition: cur.composition
-              ? ([
-                  builtinIdToApi.get(cur.composition[0]) || cur.composition[0],
-                  builtinIdToApi.get(cur.composition[1]) || cur.composition[1]
-                ] as [string, string])
-              : undefined,
-            bestHolders: cur.bestHolders?.map((cid) => builtinChampIdToApi.get(cid) || cid)
+            tier: li.tier || cur.tier,
+            avgPlace: li.avgPlace ?? cur.avgPlace,
+            top4Rate: li.top4Rate ?? cur.top4Rate,
+            winRate: li.winRate ?? cur.winRate,
+            description: li.description || cur.description,
+            descriptionVi: li.descriptionVi || cur.descriptionVi,
+            composition:
+              li.composition ||
+              (cur.composition
+                ? ([
+                    builtinIdToApi.get(cur.composition[0]) || cur.composition[0],
+                    builtinIdToApi.get(cur.composition[1]) || cur.composition[1]
+                  ] as [string, string])
+                : undefined),
+            bestHolders:
+              li.bestHolders && li.bestHolders.length > 0
+                ? li.bestHolders
+                : cur.bestHolders?.map((cid) => builtinChampIdToApi.get(cid) || cid)
           };
         });
 
@@ -232,10 +246,8 @@ export const App: React.FC = () => {
               })
             : BUILTIN_DATASET.comps;
 
-        const existingAugNames = new Set(BUILTIN_DATASET.augments.map((a) => a.nameVi.toLowerCase()));
-        const extraLiveAugs = (live.augments || [])
-          .filter((a) => !existingAugNames.has(a.nameVi.toLowerCase()))
-          .slice(0, 140);
+        const finalAugments =
+          live.augments && live.augments.length > 0 ? live.augments : BUILTIN_DATASET.augments;
 
         setDataset((prev) => ({
           ...prev,
@@ -250,8 +262,9 @@ export const App: React.FC = () => {
           lastUpdated: Date.now(),
           champions: mergedChamps,
           traits: live.traits && live.traits.length > 0 ? live.traits : prev.traits,
+          traitStats: live.traitStats || prev.traitStats,
           items: mergedItems.length > 0 ? mergedItems : prev.items,
-          augments: [...BUILTIN_DATASET.augments, ...extraLiveAugs],
+          augments: finalAugments,
           comps: finalComps
         }));
 
@@ -294,9 +307,10 @@ export const App: React.FC = () => {
     { id: 'comps', label: t(lang, 'navComps'), icon: <Shield className="w-3.5 h-3.5" /> },
     { id: 'items', label: lang === 'vi' ? 'Trang bị' : 'Items', icon: <Gem className="w-3.5 h-3.5" /> },
     { id: 'champions', label: t(lang, 'navChampions'), icon: <Users className="w-3.5 h-3.5" /> },
+    { id: 'traits', label: lang === 'vi' ? 'Tộc/Hệ' : 'Traits', icon: <Compass className="w-3.5 h-3.5" /> },
     {
       id: 'augments',
-      label: t(lang, 'navAugments'),
+      label: lang === 'vi' ? 'Lõi' : 'Augments',
       icon: <LayoutGrid className="w-3.5 h-3.5" />,
       hidden: !settings.augmentDataEnabled
     },
@@ -570,6 +584,17 @@ export const App: React.FC = () => {
               await handleUpdateTracked(next, playerLevel);
               await bridge.toggleOverlay(true);
             }}
+          />
+        )}
+
+        {activeTab === 'traits' && (
+          <TraitsPage
+            traits={dataset.traits}
+            traitStats={dataset.traitStats || []}
+            champions={dataset.champions}
+            patch={dataset.patch}
+            isLive={dataset.source === 'metatft-live'}
+            lang={lang}
           />
         )}
 

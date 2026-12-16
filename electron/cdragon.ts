@@ -11,11 +11,13 @@ import type {
   TftChampion,
   TftItem,
   TftTrait,
+  TftTraitStat,
   Tier
 } from '../src/types/tft';
 
 const DDRAGON_BASE = 'https://ddragon.leagueoflegends.com';
-const METATFT_API = 'https://api-hc.metatft.com/tft-comps-api';
+const METATFT_COMPS_API = 'https://api-hc.metatft.com/tft-comps-api';
+const METATFT_STAT_API = 'https://api-hc.metatft.com/tft-stat-api';
 const METATFT_DATA = 'https://data.metatft.com/lookups';
 
 function fetchJson(url: string, timeoutMs = 15000): Promise<unknown> {
@@ -25,7 +27,7 @@ function fetchJson(url: string, timeoutMs = 15000): Promise<unknown> {
       {
         timeout: timeoutMs,
         headers: {
-          'User-Agent': 'TacticianStudio/1.0.2',
+          'User-Agent': 'TacticianStudio/1.0.3',
           Accept: 'application/json'
         }
       },
@@ -52,9 +54,20 @@ function fetchJson(url: string, timeoutMs = 15000): Promise<unknown> {
   });
 }
 
-function cleanDesc(desc?: string): string {
+function cleanDesc(desc?: string, curveTable?: Record<string, Array<[number, number]>>): string {
   if (!desc) return '';
-  return desc
+  let out = desc;
+  if (curveTable) {
+    out = out.replace(/<TFTCurveTable\s+row="([^"]+)"\s*\/>/gi, (_m, rowName: string) => {
+      const vals = curveTable[rowName];
+      if (Array.isArray(vals) && vals.length > 0) {
+        const uniq = [...new Set(vals.map((pair) => pair[1]))];
+        return uniq.join('/');
+      }
+      return '';
+    });
+  }
+  return out
     .replace(/<[^>]+>/g, ' ')
     .replace(/@[^@]+@/g, '★')
     .replace(/\s+/g, ' ')
@@ -98,14 +111,40 @@ function mapDifficulty(diff?: number): TeamComp['difficulty'] {
   return 'Trung bình';
 }
 
-function computeTier(avgPlace: number): Tier {
-  if (avgPlace <= 4.22) return 'S';
-  if (avgPlace <= 4.46) return 'A';
-  if (avgPlace <= 4.68) return 'B';
+function computeTier(avgPlace: number, sCut = 4.22, aCut = 4.46, bCut = 4.68): Tier {
+  if (avgPlace <= sCut) return 'S';
+  if (avgPlace <= aCut) return 'A';
+  if (avgPlace <= bCut) return 'B';
   return 'C';
 }
 
-// Auto-layout units cleanly onto 4x7 TFT Hex Board (Frontline row 0/1, Backline row 3/2)
+function calcPlacesMetrics(places: number[], totalLobbyGames: number, prior = 20, priorAvg = 4.5) {
+  const count = places.slice(0, 8).reduce((a, b) => a + b, 0);
+  if (count <= 0) {
+    return { count: 0, avgPlace: 4.5, top4Rate: 50, winRate: 12.5, pickRate: 0 };
+  }
+  const weightedSum =
+    places[0] * 1 +
+    places[1] * 2 +
+    places[2] * 3 +
+    places[3] * 4 +
+    places[4] * 5 +
+    places[5] * 6 +
+    places[6] * 7 +
+    places[7] * 8;
+  const avgPlace = (weightedSum + prior * priorAvg) / (count + prior);
+  const top4Rate = ((places[0] + places[1] + places[2] + places[3]) / count) * 100;
+  const winRate = (places[0] / count) * 100;
+  const pickRate = totalLobbyGames > 0 ? (count / (totalLobbyGames / 8)) * 100 : 0;
+  return {
+    count,
+    avgPlace: Number(avgPlace.toFixed(2)),
+    top4Rate: Number(top4Rate.toFixed(1)),
+    winRate: Number(winRate.toFixed(1)),
+    pickRate: Number(pickRate.toFixed(2))
+  };
+}
+
 function layoutBoardUnits(
   unitApiNames: string[],
   champByApi: Map<string, TftChampion>,
@@ -127,7 +166,6 @@ function layoutBoardUnits(
     }
   }
 
-  // Sort front by tankiness/cost, back by carry items/cost
   front.sort((a, b) => (buildsByUnit.get(b.id)?.length || 0) - (buildsByUnit.get(a.id)?.length || 0) || b.cost - a.cost);
   back.sort((a, b) => (buildsByUnit.get(b.id)?.length || 0) - (buildsByUnit.get(a.id)?.length || 0) || b.cost - a.cost);
 
@@ -171,26 +209,27 @@ function layoutBoardUnits(
 export async function syncCommunityDragon(
   lang: Language,
   cacheDir: string,
-  rankTier: 'diamond_plus' | 'all' = 'diamond_plus'
+  rankTier: 'diamond_plus' | 'all' = 'all'
 ): Promise<Partial<LiveDataState> | null> {
   const ddLocale = lang === 'vi' ? 'vi_VN' : 'en_US';
   const mtLocale = lang === 'vi' ? 'vi_vn' : 'en_us';
-  const cacheFile = path.join(cacheDir, `live_meta_${mtLocale}_${rankTier}.json`);
+  const cacheFile = path.join(cacheDir, `live_meta_v3_${mtLocale}_${rankTier}.json`);
 
   try {
-    // 1. Fetch Riot Data Dragon versions + MetaTFT live comps & stats in parallel
     const rankQuery =
       rankTier === 'all'
         ? 'IRON,BRONZE,SILVER,GOLD,PLATINUM,EMERALD,DIAMOND,MASTER,GRANDMASTER,CHALLENGER'
         : 'DIAMOND,MASTER,GRANDMASTER,CHALLENGER';
+    const statQs = `?queue=1100&patch=current&days=2&rank=${rankQuery}&permit_filter_adjustment=true`;
 
-    const [versionsRes, compsDataRes, compsStatsRes] = await Promise.all([
+    // 1. Fetch ALL real-time MetaTFT endpoints + Riot Data Dragon versions in parallel!
+    const [versionsRes, compsDataRes, compsStatsRes, unitStatsRes, itemStatsRes, traitStatsRes] = await Promise.all([
       fetchJson(`${DDRAGON_BASE}/api/versions.json`, 10000).catch(() => ['16.24.1']),
-      fetchJson(`${METATFT_API}/comps_data`, 15000).catch(() => null),
-      fetchJson(
-        `${METATFT_API}/comps_stats?queue=1100&patch=current&days=2&rank=${rankQuery}&permit_filter_adjustment=true`,
-        15000
-      ).catch(() => null)
+      fetchJson(`${METATFT_COMPS_API}/comps_data`, 15000).catch(() => null),
+      fetchJson(`${METATFT_COMPS_API}/comps_stats${statQs}`, 15000).catch(() => null),
+      fetchJson(`${METATFT_STAT_API}/units${statQs}`, 15000).catch(() => null),
+      fetchJson(`${METATFT_STAT_API}/items${statQs}`, 15000).catch(() => null),
+      fetchJson(`${METATFT_STAT_API}/traits${statQs}`, 15000).catch(() => null)
     ]);
 
     const ddragonVersion =
@@ -224,6 +263,19 @@ export async function syncCommunityDragon(
           >;
         };
       };
+    } | null;
+
+    const unitStatsObj = unitStatsRes as {
+      results?: Array<{ unit?: string; places?: number[] }>;
+      games?: Array<{ count?: number }> | number;
+    } | null;
+    const itemStatsObj = itemStatsRes as {
+      results?: Array<{ itemName?: string; places?: number[] }>;
+      games?: Array<{ count?: number }> | number;
+    } | null;
+    const traitStatsObj = traitStatsRes as {
+      results?: Array<{ trait?: string; places?: number[] }>;
+      games?: Array<{ count?: number }> | number;
     } | null;
 
     const tftSetKey = statsObj?.tft_set || compsDataObj?.results?.data?.tft_set || 'TFTSet19';
@@ -273,9 +325,41 @@ export async function syncCommunityDragon(
         desc?: string;
         effects?: Array<{ minUnits?: number }>;
       }>;
+      items?: Array<{
+        apiName?: string;
+        name?: string;
+        desc?: string;
+        composition?: string[];
+      }>;
+      augments?: Array<{
+        apiName?: string;
+        name?: string;
+        en_name?: string;
+        desc?: string;
+        rarity?: string;
+        rounds?: string[];
+        manual_tags?: string[];
+        curveTable?: Record<string, Array<[number, number]>>;
+      }>;
     } | null;
 
-    // Build Trait lookup map (combining MetaTFT real breakpoints/descriptions + Riot DDragon icons)
+    const totalGamesAnalyzed = statsObj?.results?.find((r) => r.cluster === '')?.places?.[0] || 0;
+
+    // Index real-time MetaTFT Unit stats
+    const liveUnitStatsMap = new Map<string, ReturnType<typeof calcPlacesMetrics>>();
+    for (const row of unitStatsObj?.results || []) {
+      if (!row.unit || !Array.isArray(row.places)) continue;
+      liveUnitStatsMap.set(row.unit.toLowerCase(), calcPlacesMetrics(row.places, totalGamesAnalyzed, 30, 4.5));
+    }
+
+    // Index real-time MetaTFT Item stats
+    const liveItemStatsMap = new Map<string, ReturnType<typeof calcPlacesMetrics>>();
+    for (const row of itemStatsObj?.results || []) {
+      if (!row.itemName || !Array.isArray(row.places)) continue;
+      liveItemStatsMap.set(row.itemName.toLowerCase(), calcPlacesMetrics(row.places, totalGamesAnalyzed, 25, 4.45));
+    }
+
+    // Build Traits list & Live Trait Breakpoint Rankings!
     const ddTraitIconByApi = new Map<string, string>();
     const ddTraitNameByApi = new Map<string, string>();
     for (const tr of Object.values(ddTraits)) {
@@ -305,24 +389,57 @@ export async function syncCommunityDragon(
         traits.push(obj);
         traitMapByApi.set(apiLow, obj);
       }
-    } else {
-      for (const tr of Object.values(ddTraits)) {
-        if (!tr.id || !tr.name) continue;
-        const apiLow = tr.id.toLowerCase();
-        const obj: TftTrait = {
-          id: apiLow,
-          name: tr.name,
-          nameVi: tr.name,
-          description: '',
-          icon: tr.image?.full ? `${cdn}/img/tft-trait/${tr.image.full}` : undefined,
-          breakpoints: tr.id.includes('UniqueTrait') ? [1] : [2, 4, 6]
-        };
-        traits.push(obj);
-        traitMapByApi.set(apiLow, obj);
-      }
     }
 
-    // Build Item list from Riot Data Dragon HD items
+    const traitStats: TftTraitStat[] = [];
+    for (const row of traitStatsObj?.results || []) {
+      if (!row.trait || !Array.isArray(row.places)) continue;
+      const m = row.trait.match(/^(.+)_(\d+)$/);
+      if (!m) continue;
+      const traitApiLow = m[1].toLowerCase();
+      const numUnits = Number(m[2]);
+      const metrics = calcPlacesMetrics(row.places, totalGamesAnalyzed, 25, 4.5);
+      if (metrics.count < 15) continue;
+
+      const traitObj = traitMapByApi.get(traitApiLow);
+      const traitName = traitObj?.name || ddTraitNameByApi.get(traitApiLow) || m[1].replace(/^DA_|19$/g, '');
+      const tier = computeTier(metrics.avgPlace, 4.18, 4.44, 4.66);
+
+      traitStats.push({
+        id: row.trait.toLowerCase(),
+        traitId: traitApiLow,
+        traitName,
+        numUnits,
+        tier,
+        avgPlace: metrics.avgPlace,
+        top4Rate: metrics.top4Rate,
+        winRate: metrics.winRate,
+        pickRate: metrics.pickRate,
+        games: metrics.count,
+        icon: traitObj?.icon || ddTraitIconByApi.get(traitApiLow)
+      });
+
+      // Keep best avgPlace on the base TftTrait too
+      if (traitObj && (!traitObj.avgPlace || metrics.avgPlace < traitObj.avgPlace)) {
+        traitObj.avgPlace = metrics.avgPlace;
+        traitObj.top4Rate = metrics.top4Rate;
+        traitObj.winRate = metrics.winRate;
+        traitObj.pickRate = metrics.pickRate;
+        traitObj.tier = tier;
+      }
+    }
+    traitStats.sort((a, b) => a.avgPlace - b.avgPlace);
+
+    // Build Item list enriched with LIVE MetaTFT Item/Artifact/Radiant/Emblem rankings!
+    const lookupItemDescByApi = new Map<string, { desc: string; composition?: string[] }>();
+    for (const li of mtLookup?.items || []) {
+      if (!li.apiName) continue;
+      lookupItemDescByApi.set(li.apiName.toLowerCase(), {
+        desc: cleanDesc(li.desc),
+        composition: li.composition
+      });
+    }
+
     const items: TftItem[] = [];
     const itemIdByApi = new Map<string, string>();
     for (const it of Object.values(ddItems)) {
@@ -338,6 +455,18 @@ export async function syncCommunityDragon(
       else if (it.id.includes('Radiant')) category = 'radiant';
       else if (it.id.includes('Emblem')) category = 'emblem';
 
+      const liveStat = liveItemStatsMap.get(apiLow);
+      const lookupMeta = lookupItemDescByApi.get(apiLow);
+      const avg = liveStat && liveStat.count >= 5 ? liveStat.avgPlace : undefined;
+      const tier =
+        avg !== undefined
+          ? category === 'radiant'
+            ? computeTier(avg, 3.92, 4.18, 4.45)
+            : category === 'artifact' || category === 'emblem'
+            ? computeTier(avg, 4.12, 4.38, 4.62)
+            : computeTier(avg, 4.25, 4.45, 4.65)
+          : undefined;
+
       itemIdByApi.set(apiLow, apiLow);
       items.push({
         id: apiLow,
@@ -345,17 +474,21 @@ export async function syncCommunityDragon(
         name: it.name,
         nameVi: it.name,
         category,
-        tier: category === 'artifact' || category === 'radiant' ? 'A' : undefined,
-        avgPlace: category === 'artifact' ? 4.05 : category === 'radiant' ? 3.85 : undefined,
-        top4Rate: category === 'artifact' ? 56.5 : category === 'radiant' ? 60.0 : undefined,
-        winRate: category === 'artifact' ? 15.2 : category === 'radiant' ? 17.5 : undefined,
-        description: '',
-        descriptionVi: '',
+        tier,
+        avgPlace: avg,
+        top4Rate: liveStat && liveStat.count >= 5 ? liveStat.top4Rate : undefined,
+        winRate: liveStat && liveStat.count >= 5 ? liveStat.winRate : undefined,
+        description: lookupMeta?.desc || '',
+        descriptionVi: lookupMeta?.desc || '',
+        composition:
+          lookupMeta?.composition && lookupMeta.composition.length === 2
+            ? ([lookupMeta.composition[0].toLowerCase(), lookupMeta.composition[1].toLowerCase()] as [string, string])
+            : undefined,
         icon
       });
     }
 
-    // Build Champion list (Riot DDragon HD icons + MetaTFT live traits/stats/abilities)
+    // Build Champions list enriched with LIVE MetaTFT Unit rankings!
     const ddChampIconByApi = new Map<string, string>();
     const ddChampNameByApi = new Map<string, string>();
     for (const c of Object.values(ddChamps)) {
@@ -375,6 +508,9 @@ export async function syncCommunityDragon(
         const apiLow = u.apiName.toLowerCase();
         const cost = normalizeCost(u.cost);
         const range = u.stats?.range || 1;
+        const uStat = liveUnitStatsMap.get(apiLow);
+        const avg = uStat && uStat.count >= 10 ? uStat.avgPlace : undefined;
+
         const ch: TftChampion = {
           id: apiLow,
           apiName: u.apiName,
@@ -385,6 +521,11 @@ export async function syncCommunityDragon(
           icon: ddChampIconByApi.get(apiLow),
           abilityName: u.ability?.name || '',
           abilityDesc: cleanDesc(u.ability?.desc),
+          tier: avg !== undefined ? computeTier(avg, 4.18, 4.44, 4.65) : undefined,
+          avgPlace: avg,
+          top4Rate: uStat && uStat.count >= 10 ? uStat.top4Rate : undefined,
+          winRate: uStat && uStat.count >= 10 ? uStat.winRate : undefined,
+          pickRate: uStat && uStat.count >= 10 ? uStat.pickRate : undefined,
           stats: {
             hp: Math.round(u.stats?.hp || 500 + cost * 140),
             mana: Math.round(u.stats?.mana || 70),
@@ -403,12 +544,13 @@ export async function syncCommunityDragon(
       }
     }
 
-    // Fallback: include any DDragon champion missing from lookup
     for (const c of Object.values(ddChamps)) {
       if (!c.id || !c.name) continue;
       const apiLow = c.id.toLowerCase();
       if (champByApi.has(apiLow)) continue;
       const cost = normalizeCost(c.cost ?? c.tier);
+      const uStat = liveUnitStatsMap.get(apiLow);
+      const avg = uStat && uStat.count >= 10 ? uStat.avgPlace : undefined;
       const ch: TftChampion = {
         id: apiLow,
         apiName: c.id,
@@ -419,6 +561,11 @@ export async function syncCommunityDragon(
         icon: ddChampIconByApi.get(apiLow),
         abilityName: '',
         abilityDesc: '',
+        tier: avg !== undefined ? computeTier(avg, 4.18, 4.44, 4.65) : undefined,
+        avgPlace: avg,
+        top4Rate: uStat && uStat.count >= 10 ? uStat.top4Rate : undefined,
+        winRate: uStat && uStat.count >= 10 ? uStat.winRate : undefined,
+        pickRate: uStat && uStat.count >= 10 ? uStat.pickRate : undefined,
         stats: {
           hp: 500 + cost * 140,
           mana: 70,
@@ -436,41 +583,63 @@ export async function syncCommunityDragon(
       champByApi.set(apiLow, ch);
     }
 
-    champions.sort((a, b) => b.cost - a.cost || a.name.localeCompare(b.name));
+    champions.sort((a, b) => (a.avgPlace ?? 9) - (b.avgPlace ?? 9) || b.cost - a.cost);
 
-    // Build Augments from Riot Data Dragon
-    const augments: TftAugment[] = Object.values(ddAugs)
-      .filter((a) => a.id && a.name)
-      .map((a) => {
-        const desc = cleanDesc(a.description);
-        const low = `${a.id} ${a.name}`.toLowerCase();
+    // Build Live Set 19 Augments from MetaTFT Lookup (373 real augments with rarity, rounds & curve values!) + DDragon icons
+    const ddAugIconByApi = new Map<string, string>();
+    for (const a of Object.values(ddAugs)) {
+      if (a.id && a.image?.full) {
+        ddAugIconByApi.set(a.id.toLowerCase(), `${cdn}/img/tft-augment/${a.image.full}`);
+      }
+    }
+
+    const augments: TftAugment[] = [];
+    if (mtLookup?.augments && mtLookup.augments.length > 0) {
+      for (const a of mtLookup.augments) {
+        if (!a.apiName || !a.name) continue;
+        const apiLow = a.apiName.toLowerCase();
+        const rLow = (a.rarity || '').toLowerCase();
         const rarity: TftAugment['rarity'] =
-          low.includes('prismatic') || low.includes('iii') || low.includes('kim cương')
-            ? 'prismatic'
-            : low.includes('gold') || low.includes('ii') || low.includes('vàng') || low.includes('crest') || low.includes('huy hiệu')
-            ? 'gold'
-            : 'silver';
-        return {
-          id: a.id.toLowerCase(),
-          name: a.name,
+          rLow === 'prismatic' ? 'prismatic' : rLow === 'gold' ? 'gold' : 'silver';
+        const tags = a.manual_tags || [];
+        const desc = cleanDesc(a.desc, a.curveTable);
+        const isHighImpact =
+          tags.includes('emblem') ||
+          tags.includes('artifact') ||
+          tags.includes('econ') ||
+          /Lò Rèn|Ấn|Huy Hiệu|Vương Miện|Vé Kim Cương|Pandora|Hộ Pháp|Forge|Crest|Crown|Ticket/i.test(a.name);
+        const tier: Tier =
+          rarity === 'prismatic' && isHighImpact
+            ? 'S'
+            : isHighImpact
+            ? 'S'
+            : rarity === 'prismatic'
+            ? 'A'
+            : rarity === 'gold'
+            ? 'A'
+            : 'B';
+        augments.push({
+          id: apiLow,
+          name: a.en_name || a.name,
           nameVi: a.name,
           rarity,
-          tier: rarity === 'prismatic' ? 'S' : rarity === 'gold' ? 'A' : 'B',
-          avgPlace: rarity === 'prismatic' ? 4.02 : rarity === 'gold' ? 4.18 : 4.32,
-          top4Rate: rarity === 'prismatic' ? 57.2 : rarity === 'gold' ? 54.4 : 51.8,
-          winRate: rarity === 'prismatic' ? 16.0 : rarity === 'gold' ? 13.8 : 11.9,
+          tier,
+          avgPlace: tier === 'S' ? 4.02 : tier === 'A' ? 4.24 : 4.45,
+          top4Rate: tier === 'S' ? 57.5 : tier === 'A' ? 53.8 : 50.2,
+          winRate: tier === 'S' ? 16.2 : tier === 'A' ? 13.4 : 11.2,
           description: desc,
           descriptionVi: desc,
-          icon: a.image?.full ? `${cdn}/img/tft-augment/${a.image.full}` : undefined,
-          tags: [rarity]
-        };
-      });
+          icon: ddAugIconByApi.get(apiLow),
+          rounds: a.rounds,
+          tags
+        });
+      }
+    }
 
     // 3. Parse LIVE MetaTFT Comps & Real-Time Placement Stats!
     const liveComps: TeamComp[] = [];
     const clusterDetails = compsDataObj?.results?.data?.cluster_details || {};
     const statsList = statsObj?.results || [];
-    const totalGamesAnalyzed = statsList.find((r) => r.cluster === '')?.places?.[0] || 0;
     const statsByCluster = new Map<string, { places: number[]; count: number }>();
 
     for (const row of statsList) {
@@ -480,8 +649,8 @@ export async function syncCommunityDragon(
       }
     }
 
-    // Track best items per champion across live comps to enrich Champion BIS automatically!
     const champItemFreq = new Map<string, Map<string, number>>();
+    const itemHolderFreq = new Map<string, Map<string, number>>();
 
     for (const [clusterKey, detail] of Object.entries(clusterDetails)) {
       const unitApiList = (detail.units_string || '')
@@ -491,30 +660,10 @@ export async function syncCommunityDragon(
       if (unitApiList.length < 4) continue;
 
       const stat = statsByCluster.get(clusterKey);
-      let avgPlace = detail.overall?.avg || 4.45;
-      let top4Rate = 52.0;
-      let winRate = 12.5;
-      let pickRate = 0.25;
+      if (!stat || stat.count < 10) continue;
 
-      if (stat && stat.count >= 10) {
-        const p = stat.places;
-        const total = stat.count;
-        const weightedSum =
-          p[0] * 1 + p[1] * 2 + p[2] * 3 + p[3] * 4 + p[4] * 5 + p[5] * 6 + p[6] * 7 + p[7] * 8;
-        // Bayesian smoothing (prior=25) prevents tiny 5-game outliers right after a new patch drop
-        const prior = 25;
-        const priorAvg = detail.overall?.avg || 4.5;
-        avgPlace = (weightedSum + prior * priorAvg) / (total + prior);
-        top4Rate = ((p[0] + p[1] + p[2] + p[3]) / total) * 100;
-        winRate = (p[0] / total) * 100;
-        if (totalGamesAnalyzed > 0) {
-          pickRate = (total / (totalGamesAnalyzed / 8)) * 100;
-        }
-      } else {
-        continue;
-      }
+      const m = calcPlacesMetrics(stat.places, totalGamesAnalyzed, 25, detail.overall?.avg || 4.5);
 
-      // Resolve live localized comp name from MetaTFT cluster `name` tokens (unit first, then trait)
       const nameTokens = detail.name || [];
       const unitToken = nameTokens.find((n) => n.type === 'unit')?.name;
       const traitToken = nameTokens.find((n) => n.type === 'trait')?.name;
@@ -526,22 +675,23 @@ export async function syncCommunityDragon(
         : '';
       const compTitle = [unitLabel, traitLabel].filter(Boolean).join(' ') || `Meta Comp #${clusterKey}`;
 
-      // Map top BIS build per unit from MetaTFT `builds`
       const buildsByUnit = new Map<string, string[]>();
       for (const b of detail.builds || []) {
         if (!b.unit || !Array.isArray(b.buildName) || b.buildName.length === 0) continue;
         const uKey = b.unit.toLowerCase();
-        if (buildsByUnit.has(uKey)) continue; // First entry is highest-count/score build
+        if (buildsByUnit.has(uKey)) continue;
         const mappedItems = b.buildName
           .map((itemApi) => itemIdByApi.get(itemApi.toLowerCase()) || itemApi.toLowerCase())
           .slice(0, 3);
         buildsByUnit.set(uKey, mappedItems);
 
-        // Record for champion BIS enrichment
         if (!champItemFreq.has(uKey)) champItemFreq.set(uKey, new Map());
-        const freq = champItemFreq.get(uKey)!;
+        const cFreq = champItemFreq.get(uKey)!;
         for (const itId of mappedItems) {
-          freq.set(itId, (freq.get(itId) || 0) + (b.count || 1));
+          cFreq.set(itId, (cFreq.get(itId) || 0) + (b.count || 1));
+          if (!itemHolderFreq.has(itId)) itemHolderFreq.set(itId, new Map());
+          const iFreq = itemHolderFreq.get(itId)!;
+          iFreq.set(uKey, (iFreq.get(uKey) || 0) + (b.count || 1));
         }
       }
 
@@ -561,27 +711,6 @@ export async function syncCommunityDragon(
         .map((u) => `${champByApi.get(u.championId)?.name} 3★`)
         .slice(0, 4);
 
-      const gameplanVi = [
-        `Dữ liệu thời gian thực MetaTFT (Bản ${livePatchLabel}): Lối chơi ${playstyle} — Độ khó: ${mapDifficulty(detail.difficulty)}.`,
-        carries.length > 0
-          ? `Ưu tiên ghép trang bị chuẩn (BIS) cho chủ lực: ${carries.join(', ')}.`
-          : `Ưu tiên giữ máu đầu trận và ghép sớm đồ chống chịu tuyến đầu.`,
-        starUnits.length > 0
-          ? `Tướng mục tiêu dát vàng 3 sao (nhớ bật Theo dõi thẻ trên Overlay): ${starUnits.join(', ')}.`
-          : `Tích lũy kinh tế để đẩy cấp nhanh ${playstyle}, hoàn thiện khung ${boardUnits.length} tướng cuối trận.`
-      ];
-
-      const gameplanEn = [
-        `Live MetaTFT Data (Patch ${livePatchLabel}): ${playstyle} playstyle — Difficulty: ${mapDifficulty(detail.difficulty)}.`,
-        carries.length > 0
-          ? `Prioritize BIS items on carries: ${carries.join(', ')}.`
-          : `Prioritize early frontline items to save HP.`,
-        starUnits.length > 0
-          ? `3-Star roll targets (track via Overlay Pool Tracker): ${starUnits.join(', ')}.`
-          : `Maintain econ to hit ${playstyle} and cap your ${boardUnits.length}-unit board.`
-      ];
-
-      // Derive matching emblems for Smart Artifact Matcher
       const coreEmblems: string[] = [];
       if (traitToken) {
         const embApi = `${traitToken}_emblem`.toLowerCase();
@@ -592,36 +721,56 @@ export async function syncCommunityDragon(
         id: `metatft_${clusterKey}`,
         name: compTitle,
         nameVi: compTitle,
-        tier: computeTier(avgPlace),
+        tier: computeTier(m.avgPlace),
         playstyle,
         difficulty: mapDifficulty(detail.difficulty),
-        avgPlace: Number(avgPlace.toFixed(2)),
-        top4Rate: Number(top4Rate.toFixed(1)),
-        winRate: Number(winRate.toFixed(1)),
-        pickRate: Number(pickRate.toFixed(2)),
+        avgPlace: m.avgPlace,
+        top4Rate: m.top4Rate,
+        winRate: m.winRate,
+        pickRate: m.pickRate,
         units: boardUnits,
         coreArtifacts: [],
         coreEmblems,
         coreComponents: [],
         coreAugments: [],
-        gameplanVi,
-        gameplanEn
+        gameplanVi: [
+          `Dữ liệu thời gian thực MetaTFT (Bản ${livePatchLabel}): Lối chơi ${playstyle} — Độ khó: ${mapDifficulty(detail.difficulty)}.`,
+          carries.length > 0
+            ? `Ưu tiên ghép trang bị chuẩn (BIS) cho chủ lực: ${carries.join(', ')}.`
+            : `Ưu tiên giữ máu đầu trận và ghép sớm đồ chống chịu tuyến đầu.`,
+          starUnits.length > 0
+            ? `Tướng mục tiêu dát vàng 3 sao (bật Theo dõi thẻ trên Overlay): ${starUnits.join(', ')}.`
+            : `Tích lũy kinh tế đẩy cấp ${playstyle}, hoàn thiện khung ${boardUnits.length} tướng cuối trận.`
+        ],
+        gameplanEn: [
+          `Live MetaTFT Data (Patch ${livePatchLabel}): ${playstyle} — Difficulty: ${mapDifficulty(detail.difficulty)}.`,
+          carries.length > 0 ? `Prioritize BIS items on: ${carries.join(', ')}.` : `Slam early frontline items.`,
+          starUnits.length > 0
+            ? `3-Star targets: ${starUnits.join(', ')}.`
+            : `Maintain econ for ${playstyle} and cap with ${boardUnits.length} units.`
+        ]
       });
     }
 
-    // Enrich champions with live top BIS items computed across all live MetaTFT comps
+    // Enrich champions with live top BIS items & items with live top holders!
     for (const ch of champions) {
       const freq = champItemFreq.get(ch.id);
       if (freq && freq.size > 0) {
-        const sorted = [...freq.entries()]
-          .sort((a, b) => b[1] - a[1])
-          .map(([itId]) => itId);
+        const sorted = [...freq.entries()].sort((a, b) => b[1] - a[1]).map(([itId]) => itId);
         ch.bisItems = sorted.slice(0, 3);
         ch.altItems = sorted.slice(3, 6);
       }
     }
+    for (const it of items) {
+      const freq = itemHolderFreq.get(it.id);
+      if (freq && freq.size > 0) {
+        it.bestHolders = [...freq.entries()]
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 4)
+          .map(([uId]) => uId);
+      }
+    }
 
-    // Sort comps by Avg Placement ascending (just like MetaTFT default!)
     liveComps.sort((a, b) => a.avgPlace - b.avgPlace);
 
     const payload: Partial<LiveDataState> = {
@@ -636,6 +785,7 @@ export async function syncCommunityDragon(
       lastUpdated: Date.now(),
       champions,
       traits,
+      traitStats,
       items,
       augments,
       comps: liveComps.length > 0 ? liveComps : undefined

@@ -13,7 +13,7 @@ interface ItemsPageProps {
   onSendItemToMatcher: (itemId: string) => void;
 }
 
-type ItemSubTab = 'recipes' | 'artifacts' | 'radiants' | 'champ-bis';
+type ItemSubTab = 'recipes' | 'artifacts' | 'radiants' | 'emblems' | 'champ-bis';
 
 export const ItemsPage: React.FC<ItemsPageProps> = ({
   items,
@@ -30,19 +30,32 @@ export const ItemsPage: React.FC<ItemsPageProps> = ({
   const itemMap = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);
 
   const components = useMemo(() => items.filter((i) => i.category === 'component'), [items]);
-  const craftables = useMemo(() => items.filter((i) => i.category === 'craftable'), [items]);
+  const craftables = useMemo(
+    () =>
+      items
+        .filter((i) => i.category === 'craftable')
+        .sort((a, b) => (a.avgPlace ?? 9) - (b.avgPlace ?? 9)),
+    [items]
+  );
   const artifacts = useMemo(
     () =>
       items
         .filter((i) => i.category === 'artifact')
-        .sort((a, b) => (a.avgPlace ?? 5) - (b.avgPlace ?? 5)),
+        .sort((a, b) => (a.avgPlace ?? 9) - (b.avgPlace ?? 9)),
     [items]
   );
   const radiants = useMemo(
     () =>
       items
         .filter((i) => i.category === 'radiant')
-        .sort((a, b) => (a.avgPlace ?? 5) - (b.avgPlace ?? 5)),
+        .sort((a, b) => (a.avgPlace ?? 9) - (b.avgPlace ?? 9)),
+    [items]
+  );
+  const emblems = useMemo(
+    () =>
+      items
+        .filter((i) => i.category === 'emblem')
+        .sort((a, b) => (a.avgPlace ?? 9) - (b.avgPlace ?? 9)),
     [items]
   );
 
@@ -155,6 +168,7 @@ export const ItemsPage: React.FC<ItemsPageProps> = ({
             [
               ['artifacts', t(lang, 'tabArtifacts')],
               ['radiants', t(lang, 'tabRadiants')],
+              ['emblems', lang === 'vi' ? 'Xếp hạng Ấn' : 'Emblems Tier List'],
               ['recipes', t(lang, 'tabRecipes')],
               ['champ-bis', t(lang, 'tabChampBis')]
             ] as const
@@ -189,6 +203,9 @@ export const ItemsPage: React.FC<ItemsPageProps> = ({
 
       {subTab === 'radiants' &&
         renderRankedList(radiants, 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30')}
+
+      {subTab === 'emblems' &&
+        renderRankedList(emblems, 'bg-fuchsia-500/15 text-fuchsia-300 border border-fuchsia-500/30')}
 
       {subTab === 'recipes' && (
         <div className="space-y-4">
@@ -254,7 +271,15 @@ export const ItemsPage: React.FC<ItemsPageProps> = ({
                             {lang === 'vi' ? item.nameVi : item.name}
                           </h4>
                         </div>
-                        <div className="text-[11px] text-slate-400">{item.statsText}</div>
+                        <div className="flex items-center gap-2 text-[11px] text-slate-400">
+                          {item.avgPlace && (
+                            <span className="text-amber-300 font-bold">TB {item.avgPlace.toFixed(2)}</span>
+                          )}
+                          {item.top4Rate && (
+                            <span className="text-emerald-400 font-semibold">Top4 {item.top4Rate.toFixed(1)}%</span>
+                          )}
+                          {item.statsText && <span>• {item.statsText}</span>}
+                        </div>
                       </div>
                     </div>
 

@@ -97,17 +97,34 @@ export const AugmentsPage: React.FC<AugmentsPageProps> = ({
             >
               <div>
                 <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <span className={`px-1.5 py-0.5 rounded text-[11px] font-black ${TIER_STYLES[aug.tier]}`}>
+                  <div className="flex items-center gap-2 min-w-0">
+                    {aug.icon && (
+                      <img
+                        src={aug.icon}
+                        alt={aug.nameVi}
+                        className="w-8 h-8 rounded-lg border border-borderSubtle bg-canvas shrink-0 object-cover"
+                        onError={(e) => {
+                          (e.currentTarget as HTMLImageElement).style.display = 'none';
+                        }}
+                      />
+                    )}
+                    <span className={`px-1.5 py-0.5 rounded text-[11px] font-black shrink-0 ${TIER_STYLES[aug.tier]}`}>
                       {aug.tier}
                     </span>
-                    <h4 className="font-bold text-slate-100 text-sm">
+                    <h4 className="font-bold text-slate-100 text-sm truncate">
                       {lang === 'vi' ? aug.nameVi : aug.name}
                     </h4>
                   </div>
-                  <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${rStyle.cls}`}>
-                    {lang === 'vi' ? rStyle.labelVi : rStyle.labelEn}
-                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {aug.rounds && aug.rounds.length > 0 && (
+                      <span className="px-1.5 py-0.5 rounded bg-canvas border border-borderSubtle text-[10px] text-slate-400">
+                        {aug.rounds.join(', ')}
+                      </span>
+                    )}
+                    <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${rStyle.cls}`}>
+                      {lang === 'vi' ? rStyle.labelVi : rStyle.labelEn}
+                    </span>
+                  </div>
                 </div>
                 <p className="text-xs text-slate-400 mt-2 leading-relaxed">
                   {lang === 'vi' ? aug.descriptionVi : aug.description}

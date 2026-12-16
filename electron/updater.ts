@@ -114,13 +114,18 @@ export class AppAutoUpdater {
 
     this.configure(settings);
 
-    // Auto-check shortly after startup when running packaged build & configured
+    // Auto-check shortly after startup AND periodically every 10 minutes while app stays open
     if (app.isPackaged && settings.autoCheckUpdates) {
       const parsed = parseGitHubRepo(settings.updateRepo);
       if (parsed && parsed.owner !== 'YOUR_GITHUB_USERNAME') {
         setTimeout(() => {
           void this.checkForUpdates();
         }, 5000);
+        setInterval(() => {
+          if (this.state.status !== 'downloading' && this.state.status !== 'downloaded') {
+            void this.checkForUpdates();
+          }
+        }, 10 * 60 * 1000);
       }
     }
   }
