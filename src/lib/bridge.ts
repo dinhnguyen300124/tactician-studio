@@ -1,6 +1,7 @@
 import type {
   AppSettings,
   CaptureSourceInfo,
+  CompDeepDetails,
   Language,
   LcuMatchRecord,
   LcuStatus,
@@ -28,6 +29,9 @@ export interface TacticianApi {
   closeMain: () => Promise<void>;
   toggleOverlay: (forceShow?: boolean) => Promise<boolean>;
   isOverlayVisible: () => Promise<boolean>;
+  setOverlaySize: (width: number, height: number) => Promise<void>;
+  toggleItemDock: (forceShow?: boolean) => Promise<boolean>;
+  setItemDockExpanded: (expanded: boolean) => Promise<void>;
   setOverlayClickThrough: (locked: boolean) => Promise<void>;
   setOverlayOpacity: (opacity: number) => Promise<void>;
   openExternal: (url: string) => Promise<void>;
@@ -45,6 +49,7 @@ export interface TacticianApi {
   setPinnedComp: (comp: TeamComp | null) => Promise<void>;
   updateTrackedUnits: (tracked: Record<string, TrackedUnitState>, playerLevel: number) => Promise<void>;
   getCachedLiveData: () => Promise<Partial<LiveDataState> | null>;
+  getCompDetails: (clusterCode: string, clusterId: number) => Promise<CompDeepDetails | null>;
   syncLiveData: (lang: Language, rankTier?: 'diamond_plus' | 'all') => Promise<Partial<LiveDataState> | null>;
   scanScreenOcr: () => Promise<ScreenScanResult>;
   getLcuStatus: () => Promise<LcuStatus>;
@@ -92,6 +97,9 @@ const webFallback: TacticianApi = {
   closeMain: async () => {},
   toggleOverlay: async () => false,
   isOverlayVisible: async () => false,
+  setOverlaySize: async () => {},
+  toggleItemDock: async () => false,
+  setItemDockExpanded: async () => {},
   setOverlayClickThrough: async () => {},
   setOverlayOpacity: async () => {},
   openExternal: async (url) => {
@@ -152,6 +160,7 @@ const webFallback: TacticianApi = {
     localStorage.setItem(LS_SHARED, JSON.stringify({ ...cur, trackedUnits: tracked, playerLevel }));
   },
   getCachedLiveData: async () => null,
+  getCompDetails: async () => null,
   syncLiveData: async (_lang, _rankTier) => null,
   scanScreenOcr: async () => ({ ok: false, lines: [], durationMs: 0, error: 'BROWSER_MODE' }),
   getLcuStatus: async () => ({ connected: false, autoAcceptCount: 0 }),

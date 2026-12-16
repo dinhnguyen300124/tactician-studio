@@ -26,6 +26,7 @@ import { AugmentsPage } from './pages/AugmentsPage';
 import { BuilderPage } from './pages/BuilderPage';
 import { ChampionsPage } from './pages/ChampionsPage';
 import { CompsPage } from './pages/CompsPage';
+import { ItemDockView } from './pages/ItemDockView';
 import { ItemsPage } from './pages/ItemsPage';
 import { MatchHistoryPage } from './pages/MatchHistoryPage';
 import { OverlayView } from './pages/OverlayView';
@@ -57,6 +58,9 @@ type NavTab =
 export const App: React.FC = () => {
   const isOverlayRoute =
     typeof window !== 'undefined' && window.location.hash.includes('/overlay');
+  const isItemDockRoute =
+    typeof window !== 'undefined' && window.location.hash.includes('/item-dock');
+  const isHudRoute = isOverlayRoute || isItemDockRoute;
 
   const [activeTab, setActiveTab] = useState<NavTab>('comps');
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
@@ -108,8 +112,8 @@ export const App: React.FC = () => {
       setLcuStatus(lcu);
       setOverlayVisible(ovVis);
       setUpdateState(upd);
-      // Only main window triggers fresh live network sync on startup (broadcasts to Overlay automatically!)
-      if (!isOverlayRoute) {
+      // Only main window triggers fresh live network sync on startup (broadcasts to Overlay & Item Dock automatically!)
+      if (!isHudRoute) {
         void syncWithDDragon(s.language, s.metaRankTier);
       }
     };
@@ -143,13 +147,13 @@ export const App: React.FC = () => {
 
   // Real-time background polling for MetaTFT updates (every N minutes)
   useEffect(() => {
-    if (isOverlayRoute || !settings.autoSyncMeta) return;
+    if (isHudRoute || !settings.autoSyncMeta) return;
     const ms = Math.max(5, settings.metaSyncIntervalMin || 10) * 60 * 1000;
     const timer = setInterval(() => {
       void syncWithDDragon(settings.language, settings.metaRankTier);
     }, ms);
     return () => clearInterval(timer);
-  }, [isOverlayRoute, settings.autoSyncMeta, settings.metaSyncIntervalMin, settings.language, settings.metaRankTier]);
+  }, [isHudRoute, settings.autoSyncMeta, settings.metaSyncIntervalMin, settings.language, settings.metaRankTier]);
 
   const allComps = useMemo(() => [...customComps, ...dataset.comps], [customComps, dataset.comps]);
 
@@ -266,6 +270,8 @@ export const App: React.FC = () => {
     if (finalComps.length > 0) {
       setPinnedComp((prevPin) => {
         if (!prevPin) return finalComps[0];
+        const freshMatch = finalComps.find((c) => c.id === prevPin.id);
+        if (freshMatch) return freshMatch;
         const stillValid = prevPin.units.some((u) => mergedChampMap.has(u.championId));
         return stillValid ? prevPin : finalComps[0];
       });
@@ -290,6 +296,18 @@ export const App: React.FC = () => {
   const handleSyncLiveData = async () => {
     await syncWithDDragon(settings.language, settings.metaRankTier);
   };
+
+  // Render Bottom-Left Quick Item Cheat Sheet route
+  if (isItemDockRoute) {
+    return (
+      <ItemDockView
+        settings={settings}
+        items={dataset.items}
+        champions={dataset.champions}
+        pinnedComp={pinnedComp}
+      />
+    );
+  }
 
   // Render transparent floating Overlay route
   if (isOverlayRoute) {

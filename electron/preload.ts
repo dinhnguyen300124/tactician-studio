@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer } from 'electron';
 import type {
   AppSettings,
   CaptureSourceInfo,
+  CompDeepDetails,
   Language,
   LcuMatchRecord,
   LcuStatus,
@@ -21,6 +22,9 @@ export interface TacticianBridge {
   closeMain: () => Promise<void>;
   toggleOverlay: (forceShow?: boolean) => Promise<boolean>;
   isOverlayVisible: () => Promise<boolean>;
+  setOverlaySize: (width: number, height: number) => Promise<void>;
+  toggleItemDock: (forceShow?: boolean) => Promise<boolean>;
+  setItemDockExpanded: (expanded: boolean) => Promise<void>;
   setOverlayClickThrough: (locked: boolean) => Promise<void>;
   setOverlayOpacity: (opacity: number) => Promise<void>;
   openExternal: (url: string) => Promise<void>;
@@ -44,6 +48,7 @@ export interface TacticianBridge {
 
   // Live MetaTFT + Data Dragon Sync
   getCachedLiveData: () => Promise<Partial<LiveDataState> | null>;
+  getCompDetails: (clusterCode: string, clusterId: number) => Promise<CompDeepDetails | null>;
   syncLiveData: (lang: Language, rankTier?: 'diamond_plus' | 'all') => Promise<Partial<LiveDataState> | null>;
   scanScreenOcr: () => Promise<ScreenScanResult>;
 
@@ -88,6 +93,9 @@ const api: TacticianBridge = {
   closeMain: () => ipcRenderer.invoke('win:close'),
   toggleOverlay: (forceShow) => ipcRenderer.invoke('overlay:toggle', forceShow),
   isOverlayVisible: () => ipcRenderer.invoke('overlay:isVisible'),
+  setOverlaySize: (width, height) => ipcRenderer.invoke('overlay:setSize', width, height),
+  toggleItemDock: (forceShow) => ipcRenderer.invoke('itemDock:toggle', forceShow),
+  setItemDockExpanded: (expanded) => ipcRenderer.invoke('itemDock:setExpanded', expanded),
   setOverlayClickThrough: (locked) => ipcRenderer.invoke('overlay:setClickThrough', locked),
   setOverlayOpacity: (opacity) => ipcRenderer.invoke('overlay:setOpacity', opacity),
   openExternal: (url) => ipcRenderer.invoke('app:openExternal', url),
@@ -103,6 +111,7 @@ const api: TacticianBridge = {
   updateTrackedUnits: (tracked, playerLevel) => ipcRenderer.invoke('shared:updateTracked', tracked, playerLevel),
 
   getCachedLiveData: () => ipcRenderer.invoke('data:getCached'),
+  getCompDetails: (clusterCode, clusterId) => ipcRenderer.invoke('data:getCompDetails', clusterCode, clusterId),
   syncLiveData: (lang, rankTier) => ipcRenderer.invoke('data:syncLive', lang, rankTier),
   scanScreenOcr: () => ipcRenderer.invoke('ocr:scanScreen'),
 

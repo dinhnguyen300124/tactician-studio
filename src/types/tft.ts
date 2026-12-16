@@ -109,8 +109,58 @@ export interface BoardUnit {
   isCarry?: boolean;
 }
 
+export interface CompEarlyOption {
+  level: number;
+  units: string[]; // lowercased champion IDs
+  winRate: number; // 0..100%
+  avgPlace: number;
+  count: number;
+}
+
+export interface CompLevelOption {
+  level: number;
+  units: string[];
+  traits: string[];
+  avgPlace: number;
+  count: number;
+}
+
+export interface CompDeepDetails {
+  clusterCode: string;
+  clusterId: number;
+  fetchedAt: number;
+  earlyOptions: Record<number, CompEarlyOption[]>;
+  finalLevels: Array<{ level: number; pickPct: number; avgPlace: number; count: number }>;
+  levelOptions: Record<number, CompLevelOption[]>;
+  positioning: Record<string, { row: number; col: number; count: number }>;
+  unitStats: Array<{
+    championId: string;
+    pickPct: number;
+    avgPlace: number;
+    tiers: Array<{ tier: number; avg: number; pcnt: number }>;
+  }>;
+  itemStats: Array<{
+    itemId: string;
+    avgPlace: number;
+    pickPct: number;
+    topHolders: Array<{ championId: string; avgPlace: number; delta: number }>;
+  }>;
+  traitStats: Array<{
+    traitId: string;
+    levels: Array<{ level: number; avgPlace: number; count: number }>;
+  }>;
+  counters: Array<{
+    againstCluster: string;
+    placeChange: number; // positive = opponent counters you; negative = you beat them
+    similarity: number;
+  }>;
+  proTips: Array<{ author: string; title: string; notes: string }>;
+}
+
 export interface TeamComp {
   id: string;
+  clusterId?: number;
+  clusterCode?: string;
   name: string;
   nameVi: string;
   tier: Tier;
@@ -141,6 +191,7 @@ export interface AppSettings {
   // Game features
   autoAcceptQueue: boolean;
   autoWatchScreen: boolean;
+  showItemCheatSheet: boolean;
   shopCardHint: boolean;
   matchHistoryEnabled: boolean;
   artifactRadiantRankings: boolean;
@@ -178,6 +229,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   overlayClickThrough: false,
   autoAcceptQueue: false,
   autoWatchScreen: true,
+  showItemCheatSheet: true,
   shopCardHint: true,
   matchHistoryEnabled: true,
   artifactRadiantRankings: true,

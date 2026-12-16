@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronUp, FlipHorizontal2, Hammer, Pin, Radio, RefreshCw, Search, Sparkles, Trash2 } from 'lucide-react';
 import { ChampionAvatar, ItemMiniIcon } from '../components/ChampionAvatar';
 import { HexBoard } from '../components/HexBoard';
@@ -6,7 +6,8 @@ import { buildStageTransition } from '../data/boardStages';
 import type { BoardStage } from '../data/boardStages';
 import { TIER_STYLES } from '../data/tftRules';
 import { t } from '../i18n/translations';
-import type { Language, LiveDataState, TeamComp, TftChampion, TftItem, TftTrait, Tier } from '../types/tft';
+import { bridge } from '../lib/bridge';
+import type { CompDeepDetails, Language, LiveDataState, TeamComp, TftChampion, TftItem, TftTrait, Tier } from '../types/tft';
 
 interface CompsPageProps {
   comps: TeamComp[];
@@ -54,6 +55,23 @@ export const CompsPage: React.FC<CompsPageProps> = ({
   const [expandedId, setExpandedId] = useState<string | null>(comps[0]?.id ?? null);
   const [detailStage, setDetailStage] = useState<BoardStage>('late');
   const [detailMirrored, setDetailMirrored] = useState<boolean>(false);
+  const [deepDetailsMap, setDeepDetailsMap] = useState<Record<string, CompDeepDetails>>({});
+
+  // Fetch real MetaTFT Lv 4–10 early boards + real statistical hex positioning when expanding a comp!
+  useEffect(() => {
+    if (!expandedId) return;
+    const comp = comps.find((c) => c.id === expandedId);
+    if (!comp?.clusterCode || !comp?.clusterId || deepDetailsMap[comp.id]) return;
+    let active = true;
+    void bridge.getCompDetails(comp.clusterCode, comp.clusterId).then((res) => {
+      if (active && res) {
+        setDeepDetailsMap((prev) => ({ ...prev, [comp.id]: res }));
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [expandedId, comps]);
 
   const champMap = useMemo(() => new Map(champions.map((c) => [c.id, c])), [champions]);
   const itemMap = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);
@@ -378,7 +396,46 @@ export const CompsPage: React.FC<CompsPageProps> = ({
 
               {/* Expanded Detail Panel */}
               {isExpanded && (() => {
-                const stBoard = buildStageTransition(comp, champions, detailStage, lang);
+                const deep = deepDetailsMap[comp.id];
+                const baseBoard = buildStageTransition(comp, champions, detailStage, lang);
+                let displayUnits = baseBoard.units;
+                let displayTip = baseBoard.tip;
+
+                if (deep) {
+                  if (detailStage === 'late' && Object.keys(deep.positioning).length > 0) {
+                    displayUnits = comp.units.map((u) => {
+                      const p = deep.positioning[u.championId];
+                      return p ? { ...u, row: p.row, col: p.col } : u;
+                    });
+                    displayTip =
+                      lang === 'vi'
+                        ? 'Vị trí xếp bài chuẩn thống kê thực tế từ MetaTFT (có thể bấm Đảo gương Trái ↔ Phải).'
+                        : 'Real MetaTFT statistical hex positioning (click Flip for Left ↔ Right mirror).';
+                  } else if (detailStage !== 'late') {
+                    const lv = detailStage === 'early' ? 5 : 6;
+                    const realEarly = deep.earlyOptions[lv]?.[0];
+                    if (realEarly && realEarly.units.length > 0) {
+                      const baseById = new Map(comp.units.map((u) => [u.championId, u]));
+                      displayUnits = realEarly.units.map((cid, idx) => {
+                        const existing = baseById.get(cid);
+                        const p = deep.positioning[cid];
+                        return {
+                          championId: cid,
+                          row: p?.row ?? existing?.row ?? (idx < 3 ? 0 : 3),
+                          col: p?.col ?? existing?.col ?? (idx % 7),
+                          stars: existing?.stars || 2,
+                          items: existing?.items || [],
+                          isCarry: existing?.isCarry
+                        };
+                      });
+                      displayTip =
+                        lang === 'vi'
+                          ? `Đội hình thực tế MetaTFT Cấp ${lv}: Tỉ lệ thắng vòng đấu ${realEarly.winRate}% (${realEarly.count.toLocaleString()} trận).`
+                          : `MetaTFT Live Lv ${lv}: ${realEarly.winRate}% round winrate (${realEarly.count.toLocaleString()} games).`;
+                    }
+                  }
+                }
+
                 return (
                 <div className="border-t border-borderSubtle bg-canvas/60 p-4 grid grid-cols-1 lg:grid-cols-12 gap-5">
                   <div className="lg:col-span-7 flex flex-col items-center justify-center bg-panel/70 border border-borderSubtle rounded-xl p-3 overflow-x-auto space-y-2">
@@ -418,17 +475,50 @@ export const CompsPage: React.FC<CompsPageProps> = ({
                       </button>
                     </div>
                     <HexBoard
-                      units={stBoard.units}
+                      units={displayUnits}
                       champions={champions}
                       items={items}
                       mirrored={detailMirrored}
                     />
                     <div className="w-full text-xs text-slate-300 bg-canvas/80 border border-borderSubtle rounded-lg px-3 py-2">
-                      {stBoard.tip}
+                      {displayTip}
                     </div>
                   </div>
 
                   <div className="lg:col-span-5 space-y-4">
+                    {/* Gameplan + Real MetaTFT Lv 4–7 Early Winrate Table */}
+                    {deep && Object.keys(deep.earlyOptions).length > 0 && (
+                      <div className="bg-panel border border-emerald-500/35 rounded-xl p-3.5 space-y-2">
+                        <h4 className="text-xs font-bold uppercase tracking-wider text-emerald-300">
+                          {lang === 'vi' ? 'Đầu trận chuẩn MetaTFT (Cấp 4 → 7)' : 'Live MetaTFT Early Boards (Lv 4 → 7)'}
+                        </h4>
+                        <div className="space-y-1.5">
+                          {([4, 5, 6, 7] as const).map((lv) => {
+                            const row = deep.earlyOptions[lv]?.[0];
+                            if (!row) return null;
+                            return (
+                              <div
+                                key={lv}
+                                className="flex items-center justify-between gap-2 bg-canvas/80 border border-borderSubtle rounded-lg px-2.5 py-1.5"
+                              >
+                                <span className="text-xs font-extrabold text-slate-300 w-12 shrink-0">Cấp {lv}</span>
+                                <div className="flex items-center gap-1 flex-wrap flex-1">
+                                  {row.units.map((cid, idx) => {
+                                    const ch = champMap.get(cid);
+                                    if (!ch) return null;
+                                    return <ChampionAvatar key={`${cid}-${idx}`} champion={ch} size="xs" />;
+                                  })}
+                                </div>
+                                <span className="text-xs font-black text-emerald-300 shrink-0">
+                                  {row.winRate}% thắng vòng
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
                     {/* Gameplan */}
                     <div className="bg-panel border border-borderSubtle rounded-xl p-3.5">
                       <h4 className="text-xs font-bold uppercase tracking-wider text-rose-400 mb-2">

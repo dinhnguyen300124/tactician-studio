@@ -187,6 +187,15 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             onChange={(v) => onUpdate({ autoWatchScreen: v })}
           />
           <ToggleSwitch
+            label={
+              lang === 'vi'
+                ? 'Hiện bảng Ghép đồ nhanh góc dưới trái'
+                : 'Show Bottom-Left Quick Item Cheat Sheet'
+            }
+            checked={settings.showItemCheatSheet}
+            onChange={(v) => onUpdate({ showItemCheatSheet: v })}
+          />
+          <ToggleSwitch
             label={t(lang, 'settingsShopHint')}
             checked={settings.shopCardHint}
             onChange={(v) => onUpdate({ shopCardHint: v })}

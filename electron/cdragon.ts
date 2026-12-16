@@ -4,6 +4,9 @@ import https from 'node:https';
 import type {
   BoardUnit,
   ChampionCost,
+  CompDeepDetails,
+  CompEarlyOption,
+  CompLevelOption,
   Language,
   LiveDataState,
   TeamComp,
@@ -246,6 +249,7 @@ export async function syncCommunityDragon(
     const compsDataObj = compsDataRes as {
       results?: {
         data?: {
+          cluster_id?: number;
           tft_set?: string;
           cluster_details?: Record<
             string,
@@ -638,6 +642,7 @@ export async function syncCommunityDragon(
 
     // 3. Parse LIVE MetaTFT Comps & Real-Time Placement Stats!
     const liveComps: TeamComp[] = [];
+    const liveClusterId = compsDataObj?.results?.data?.cluster_id;
     const clusterDetails = compsDataObj?.results?.data?.cluster_details || {};
     const statsList = statsObj?.results || [];
     const statsByCluster = new Map<string, { places: number[]; count: number }>();
@@ -719,6 +724,8 @@ export async function syncCommunityDragon(
 
       liveComps.push({
         id: `metatft_${clusterKey}`,
+        clusterId: liveClusterId,
+        clusterCode: clusterKey,
         name: compTitle,
         nameVi: compTitle,
         tier: computeTier(m.avgPlace),
@@ -806,6 +813,252 @@ export async function syncCommunityDragon(
     } catch {
       // Ignore cache read error
     }
+    return null;
+  }
+}
+
+const compDetailsCache = new Map<string, CompDeepDetails>();
+
+function cellNameToRowCol(cellName: string): { row: number; col: number } | null {
+  const m = cellName.match(/cell_(\d+)/i);
+  if (!m) return null;
+  const num = Number(m[1]);
+  if (!Number.isFinite(num) || num < 1 || num > 28) return null;
+  // MetaTFT cell_1..7 = backline (row 3), cell_8..14 = row 2, cell_15..21 = row 1, cell_22..28 = frontline (row 0)
+  const idx = num - 1;
+  const rowFromBottom = Math.floor(idx / 7);
+  const row = 3 - rowFromBottom;
+  const col = idx % 7;
+  return { row, col };
+}
+
+export async function fetchCompDeepDetails(
+  clusterCode: string,
+  clusterId: number
+): Promise<CompDeepDetails | null> {
+  if (!clusterCode || !clusterId) return null;
+  const cacheKey = `${clusterId}_${clusterCode}`;
+  const cached = compDetailsCache.get(cacheKey);
+  if (cached && Date.now() - cached.fetchedAt < 15 * 60 * 1000) {
+    return cached;
+  }
+
+  try {
+    const raw = (await fetchJson(
+      `${METATFT_COMPS_API}/comp_details?comp=${encodeURIComponent(clusterCode)}&cluster_id=${encodeURIComponent(
+        String(clusterId)
+      )}`,
+      12000
+    )) as {
+      results?: {
+        early_options?: Record<
+          string,
+          Array<{ level?: number; unit_list?: string; count?: number; avg?: number; win?: number }>
+        >;
+        final_levels?: Array<{ level?: string | number; count?: number; avg?: number }>;
+        options?: Record<
+          string,
+          Array<{ units_list?: string; traits_list?: string; avg?: number; count?: number; score?: number }>
+        >;
+        positioning?: {
+          units?: Record<string, { unit?: string; positions?: Array<{ cell?: string; count?: number }> }>;
+        };
+        unit_stats?: Array<{
+          unit?: string;
+          count?: number;
+          avg?: number;
+          pcnt?: number;
+          tiers?: Array<{ tier?: number; avg?: number; pcnt?: number }>;
+        }>;
+        itemNames?: Array<{
+          itemNames?: string;
+          avg?: number;
+          pcnt?: number;
+          units?: Array<{ units?: string; avg?: number; place_change?: number }>;
+        }>;
+        traits?: Array<{
+          trait?: string;
+          levels?: Array<{ level?: number; avg?: number; count?: number }>;
+        }>;
+        counters?: Array<{ against?: number | string; place_change?: number; similarity?: number }>;
+        proComps?: Array<{
+          content?: {
+            author?: { riotid?: string };
+            metadata?: { title?: string };
+            content?: { notes?: string };
+          };
+        }>;
+      };
+    };
+
+    const res = raw?.results;
+    if (!res) return null;
+
+    // 1. Early Options (Lv 4, 5, 6, 7 with REAL round winrates!)
+    const earlyOptions: Record<number, CompEarlyOption[]> = {};
+    for (const lvKey of ['4', '5', '6', '7']) {
+      const arr = res.early_options?.[lvKey];
+      if (!Array.isArray(arr) || arr.length === 0) continue;
+      earlyOptions[Number(lvKey)] = arr
+        .filter((o) => o.unit_list)
+        .slice(0, 4)
+        .map((o) => ({
+          level: Number(lvKey),
+          units: (o.unit_list || '')
+            .split('&')
+            .map((s) => s.trim().toLowerCase())
+            .filter(Boolean),
+          winRate: Number(((o.win || 0) * 100).toFixed(1)),
+          avgPlace: Number((o.avg || 4.5).toFixed(2)),
+          count: o.count || 0
+        }));
+    }
+
+    // 2. Final Levels distribution (Lv 7 29.0%, Lv 8 40.2%, Lv 9 15.3%, Lv 10 1.2%)
+    const flRaw = Array.isArray(res.final_levels) ? res.final_levels : [];
+    const totalFl = flRaw.reduce((sum, x) => sum + (x.count || 0), 0) || 1;
+    const finalLevels = flRaw
+      .map((x) => ({
+        level: Number(x.level),
+        pickPct: Number((((x.count || 0) / totalFl) * 100).toFixed(1)),
+        avgPlace: Number((x.avg || 4.5).toFixed(2)),
+        count: x.count || 0
+      }))
+      .filter((x) => x.level >= 6 && x.level <= 10)
+      .sort((a, b) => a.level - b.level);
+
+    // 3. Level 7/8/9/10 late-game board variations
+    const levelOptions: Record<number, CompLevelOption[]> = {};
+    for (const lvKey of ['7', '8', '9', '10']) {
+      const arr = res.options?.[lvKey];
+      if (!Array.isArray(arr) || arr.length === 0) continue;
+      levelOptions[Number(lvKey)] = arr
+        .filter((o) => o.units_list)
+        .slice(0, 5)
+        .map((o) => ({
+          level: Number(lvKey),
+          units: (o.units_list || '')
+            .split('&')
+            .map((s) => s.trim().toLowerCase())
+            .filter(Boolean),
+          traits: (o.traits_list || '')
+            .split('&')
+            .map((s) => s.trim().toLowerCase())
+            .filter(Boolean),
+          avgPlace: Number((o.avg || 4.5).toFixed(2)),
+          count: o.count || 0
+        }));
+    }
+
+    // 4. Real MetaTFT statistical hex positioning (greedy conflict-free assignment sorted by highest count)
+    const positioning: Record<string, { row: number; col: number; count: number }> = {};
+    const posUnits = res.positioning?.units || {};
+    const unitCandidates = Object.entries(posUnits)
+      .map(([api, info]) => ({
+        championId: api.toLowerCase(),
+        positions: (info.positions || [])
+          .map((p) => {
+            const rc = p.cell ? cellNameToRowCol(p.cell) : null;
+            return rc ? { ...rc, count: p.count || 0 } : null;
+          })
+          .filter((x): x is { row: number; col: number; count: number } => Boolean(x))
+      }))
+      .filter((u) => u.positions.length > 0)
+      .sort((a, b) => (b.positions[0]?.count || 0) - (a.positions[0]?.count || 0));
+
+    const takenHex = new Set<string>();
+    for (const cand of unitCandidates) {
+      let chosen = cand.positions.find((p) => !takenHex.has(`${p.row}-${p.col}`));
+      if (!chosen) chosen = cand.positions[0];
+      takenHex.add(`${chosen.row}-${chosen.col}`);
+      positioning[cand.championId] = chosen;
+    }
+
+    // 5. Unit stats
+    const unitStats = (res.unit_stats || [])
+      .filter((u) => u.unit)
+      .slice(0, 12)
+      .map((u) => ({
+        championId: (u.unit || '').toLowerCase(),
+        pickPct: Number(((u.pcnt || 0) * 100).toFixed(1)),
+        avgPlace: Number((u.avg || 4.5).toFixed(2)),
+        tiers: (u.tiers || [])
+          .filter((t) => typeof t.tier === 'number')
+          .map((t) => ({
+            tier: t.tier!,
+            avg: Number((t.avg || 4.5).toFixed(2)),
+            pcnt: Number(((t.pcnt || 0) * 100).toFixed(1))
+          }))
+      }));
+
+    // 6. Item priority stats
+    const itemStats = (res.itemNames || [])
+      .filter((it) => it.itemNames)
+      .slice(0, 14)
+      .map((it) => ({
+        itemId: (it.itemNames || '').toLowerCase(),
+        avgPlace: Number((it.avg || 4.5).toFixed(2)),
+        pickPct: Number(((it.pcnt || 0) * 100).toFixed(1)),
+        topHolders: (it.units || [])
+          .filter((u) => u.units)
+          .slice(0, 3)
+          .map((u) => ({
+            championId: (u.units || '').toLowerCase(),
+            avgPlace: Number((u.avg || 4.5).toFixed(2)),
+            delta: Number((u.place_change || 0).toFixed(2))
+          }))
+      }));
+
+    // 7. Trait breakpoint stats
+    const traitStats = (res.traits || [])
+      .filter((tr) => tr.trait && Array.isArray(tr.levels))
+      .slice(0, 8)
+      .map((tr) => ({
+        traitId: (tr.trait || '').toLowerCase(),
+        levels: (tr.levels || []).map((lv) => ({
+          level: lv.level || 1,
+          avgPlace: Number((lv.avg || 4.5).toFixed(2)),
+          count: lv.count || 0
+        }))
+      }));
+
+    // 8. Counters (Khắc Chế)
+    const counters = (res.counters || [])
+      .filter((c) => c.against && String(c.against) !== String(clusterCode))
+      .map((c) => ({
+        againstCluster: String(c.against),
+        placeChange: Number((c.place_change || 0).toFixed(2)),
+        similarity: Number((c.similarity || 0).toFixed(2))
+      }));
+
+    // 9. Pro Tips / Challenger Notes (incl. Set 19 Unlocks!)
+    const proTips = (res.proComps || [])
+      .map((p) => ({
+        author: p.content?.author?.riotid || 'Challenger Pro',
+        title: p.content?.metadata?.title || '',
+        notes: (p.content?.content?.notes || '').trim()
+      }))
+      .filter((p) => p.notes.length > 0)
+      .slice(0, 3);
+
+    const parsed: CompDeepDetails = {
+      clusterCode,
+      clusterId,
+      fetchedAt: Date.now(),
+      earlyOptions,
+      finalLevels,
+      levelOptions,
+      positioning,
+      unitStats,
+      itemStats,
+      traitStats,
+      counters,
+      proTips
+    };
+
+    compDetailsCache.set(cacheKey, parsed);
+    return parsed;
+  } catch {
     return null;
   }
 }

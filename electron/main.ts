@@ -23,7 +23,7 @@ import type {
 } from '../src/types/tft';
 import { DEFAULT_SETTINGS } from '../src/types/tft';
 import { LcuMonitor } from './lcu';
-import { syncCommunityDragon } from './cdragon';
+import { fetchCompDeepDetails, syncCommunityDragon } from './cdragon';
 import { AppAutoUpdater } from './updater';
 import { ocrImageFileWithWindowsOcr, windowsOcrWorker } from './ocr';
 import type { OcrLineBox, ScreenScanResult } from './ocr';
@@ -43,6 +43,7 @@ const DEV_URL = 'http://127.0.0.1:5173';
 
 let mainWindow: BrowserWindow | null = null;
 let overlayWindow: BrowserWindow | null = null;
+let itemDockWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let isQuitting = false;
 let latestLiveDataset: Partial<LiveDataState> | null = null;
@@ -108,7 +109,7 @@ function saveStore(): void {
 }
 
 function broadcast(channel: string, ...args: unknown[]): void {
-  for (const win of [mainWindow, overlayWindow]) {
+  for (const win of [mainWindow, overlayWindow, itemDockWindow]) {
     if (win && !win.isDestroyed()) {
       win.webContents.send(channel, ...args);
     }
@@ -194,12 +195,13 @@ function createMainWindow(): BrowserWindow {
 }
 
 function createOverlayWindow(): BrowserWindow {
-  const primary = screen.getPrimaryDisplay().workAreaSize;
   const win = new BrowserWindow({
-    width: 390,
-    height: 620,
-    x: Math.max(20, primary.width - 415),
-    y: 48,
+    width: 472,
+    height: 102,
+    minWidth: 360,
+    minHeight: 82,
+    x: 4,
+    y: 4,
     frame: false,
     transparent: true,
     alwaysOnTop: true,
@@ -228,6 +230,50 @@ function createOverlayWindow(): BrowserWindow {
   return win;
 }
 
+function createItemDockWindow(): BrowserWindow {
+  const primary = screen.getPrimaryDisplay().bounds;
+  const compactW = 224;
+  const compactH = 148;
+  const win = new BrowserWindow({
+    width: compactW,
+    height: compactH,
+    x: primary.x + 4,
+    y: Math.max(primary.y + 40, primary.y + primary.height - compactH - 6),
+    frame: false,
+    transparent: true,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    resizable: false,
+    hasShadow: false,
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false
+    }
+  });
+
+  win.setAlwaysOnTop(true, 'screen-saver');
+  win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  loadRendererRoute(win, '/item-dock');
+
+  return win;
+}
+
+function toggleItemDockWindow(forceShow?: boolean): boolean {
+  if (!itemDockWindow || itemDockWindow.isDestroyed()) {
+    itemDockWindow = createItemDockWindow();
+  }
+  const shouldShow = typeof forceShow === 'boolean' ? forceShow : !itemDockWindow.isVisible();
+  if (shouldShow) {
+    itemDockWindow.setAlwaysOnTop(true, 'screen-saver');
+    itemDockWindow.showInactive();
+  } else {
+    itemDockWindow.hide();
+  }
+  return shouldShow;
+}
+
 function toggleOverlayWindow(forceShow?: boolean): boolean {
   if (!overlayWindow || overlayWindow.isDestroyed()) {
     overlayWindow = createOverlayWindow();
@@ -236,11 +282,17 @@ function toggleOverlayWindow(forceShow?: boolean): boolean {
   if (shouldShow) {
     overlayWindow.setAlwaysOnTop(true, 'screen-saver');
     overlayWindow.showInactive();
+    if (store.settings.showItemCheatSheet) {
+      toggleItemDockWindow(true);
+    }
     if (store.settings.autoWatchScreen) {
       windowsOcrWorker.warmup();
     }
   } else {
     overlayWindow.hide();
+    if (itemDockWindow && !itemDockWindow.isDestroyed()) {
+      itemDockWindow.hide();
+    }
     lastAutoFrameSample = null;
   }
   broadcast('event:overlayVisibility', shouldShow);
@@ -310,32 +362,40 @@ interface NormRect {
   y1: number;
 }
 
-function getOverlayNormalizedRect(): NormRect | null {
-  if (!overlayWindow || overlayWindow.isDestroyed() || !overlayWindow.isVisible()) return null;
+function getOverlayExcludeRects(): NormRect[] {
   const primary = screen.getPrimaryDisplay();
   const pb = primary.bounds;
-  if (!pb.width || !pb.height) return null;
-  const ob = overlayWindow.getBounds();
-  return {
-    x0: Math.max(0, (ob.x - pb.x) / pb.width - 0.01),
-    y0: Math.max(0, (ob.y - pb.y) / pb.height - 0.01),
-    x1: Math.min(1, (ob.x + ob.width - pb.x) / pb.width + 0.01),
-    y1: Math.min(1, (ob.y + ob.height - pb.y) / pb.height + 0.01)
-  };
+  if (!pb.width || !pb.height) return [];
+  const rects: NormRect[] = [];
+  for (const win of [overlayWindow, itemDockWindow]) {
+    if (!win || win.isDestroyed() || !win.isVisible()) continue;
+    const ob = win.getBounds();
+    rects.push({
+      x0: Math.max(0, (ob.x - pb.x) / pb.width - 0.01),
+      y0: Math.max(0, (ob.y - pb.y) / pb.height - 0.01),
+      x1: Math.min(1, (ob.x + ob.width - pb.x) / pb.width + 0.01),
+      y1: Math.min(1, (ob.y + ob.height - pb.y) / pb.height + 0.01)
+    });
+  }
+  return rects;
 }
 
-function isInsideRect(xRatio: number, yRatio: number, rect: NormRect | null): boolean {
-  if (!rect) return false;
-  return xRatio >= rect.x0 && xRatio <= rect.x1 && yRatio >= rect.y0 && yRatio <= rect.y1;
+function isInsideAnyRect(xRatio: number, yRatio: number, rects: NormRect[]): boolean {
+  for (const rect of rects) {
+    if (xRatio >= rect.x0 && xRatio <= rect.x1 && yRatio >= rect.y0 && yRatio <= rect.y1) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function sampleFrameSignature(
   bitmap: Buffer,
   width: number,
   height: number,
-  excludeRect: NormRect | null
+  excludeRects: NormRect[]
 ): Uint8Array {
-  // Sample 10x8 grid across Stage + Augment/Anvil + Level + Shop zones (excluding our own Overlay)
+  // Sample 10x8 grid across Stage + Augment/Anvil + Level + Shop zones (excluding our own Overlay & Item Dock)
   const cols = 10;
   const rows = 8;
   const out = new Uint8Array(cols * rows * 3);
@@ -345,7 +405,7 @@ function sampleFrameSignature(
     const py = Math.min(height - 1, Math.max(0, Math.floor(yRatio * height)));
     for (let c = 0; c < cols; c++) {
       const xRatio = 0.1 + (c / (cols - 1)) * 0.75; // 0.10..0.85
-      if (isInsideRect(xRatio, yRatio, excludeRect)) {
+      if (isInsideAnyRect(xRatio, yRatio, excludeRects)) {
         out[k++] = 0;
         out[k++] = 0;
         out[k++] = 0;
@@ -383,7 +443,7 @@ async function captureAndScanScreen(mode: 'manual' | 'auto' = 'manual'): Promise
     await new Promise((r) => setTimeout(r, 45));
   }
 
-  const excludeRect = mode === 'auto' ? getOverlayNormalizedRect() : null;
+  const excludeRects = mode === 'auto' ? getOverlayExcludeRects() : [];
   let imgPath = '';
   try {
     const primary = screen.getPrimaryDisplay();
@@ -404,7 +464,7 @@ async function captureAndScanScreen(mode: 'manual' | 'auto' = 'manual'): Promise
     if (mode === 'auto') {
       const sz = src.thumbnail.getSize();
       const bmp = src.thumbnail.toBitmap();
-      const sig = sampleFrameSignature(bmp, sz.width, sz.height, excludeRect);
+      const sig = sampleFrameSignature(bmp, sz.width, sz.height, excludeRects);
       const now = Date.now();
       if (lastAutoFrameSample && frameMeanDelta(sig, lastAutoFrameSample) < 4.2 && now - lastAutoOcrAt < 5500) {
         return null; // Screen virtually unchanged — skip OCR to save CPU!
@@ -417,9 +477,10 @@ async function captureAndScanScreen(mode: 'manual' | 'auto' = 'manual'): Promise
     imgPath = path.join(os.tmpdir(), `tactician_ocr_${mode}_${autoFrameFlip}.png`);
     fs.writeFileSync(imgPath, src.thumbnail.toPNG());
     const rawResult = await ocrImageFileWithWindowsOcr(imgPath);
-    const filteredLines: OcrLineBox[] = excludeRect
-      ? rawResult.lines.filter((l) => !isInsideRect(l.xRatio, l.yRatio, excludeRect))
-      : rawResult.lines;
+    const filteredLines: OcrLineBox[] =
+      excludeRects.length > 0
+        ? rawResult.lines.filter((l) => !isInsideAnyRect(l.xRatio, l.yRatio, excludeRects))
+        : rawResult.lines;
 
     return {
       ...rawResult,
@@ -500,6 +561,7 @@ function createTray(): void {
     Menu.buildFromTemplate([
       { label: 'Mở Tactician Studio', click: () => showMainWindowAndNavigate() },
       { label: 'Ẩn / Hiện Overlay', click: () => toggleOverlayWindow() },
+      { label: 'Ẩn / Hiện Bảng Ghép Đồ Nhanh', click: () => toggleItemDockWindow() },
       { label: 'Ghép Cổ Vật Thông Minh', click: () => showMainWindowAndNavigate('artifact-matcher') },
       { type: 'separator' },
       {
@@ -521,6 +583,9 @@ function applySettingsSideEffects(settings: AppSettings): void {
 
   if (overlayWindow && !overlayWindow.isDestroyed()) {
     overlayWindow.setIgnoreMouseEvents(settings.overlayClickThrough, { forward: true });
+    if (overlayWindow.isVisible()) {
+      toggleItemDockWindow(settings.showItemCheatSheet);
+    }
   }
 
   try {
@@ -546,6 +611,23 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('overlay:toggle', (_e, forceShow?: boolean) => toggleOverlayWindow(forceShow));
   ipcMain.handle('overlay:isVisible', () => Boolean(overlayWindow && !overlayWindow.isDestroyed() && overlayWindow.isVisible()));
+  ipcMain.handle('overlay:setSize', (_e, width: number, height: number) => {
+    if (!overlayWindow || overlayWindow.isDestroyed()) return;
+    const b = overlayWindow.getBounds();
+    const w = Math.max(360, Math.min(620, Math.round(width)));
+    const h = Math.max(82, Math.min(720, Math.round(height)));
+    overlayWindow.setBounds({ x: b.x, y: b.y, width: w, height: h }, false);
+  });
+  ipcMain.handle('itemDock:toggle', (_e, forceShow?: boolean) => toggleItemDockWindow(forceShow));
+  ipcMain.handle('itemDock:setExpanded', (_e, expanded: boolean) => {
+    if (!itemDockWindow || itemDockWindow.isDestroyed()) return;
+    const b = itemDockWindow.getBounds();
+    const bottomY = b.y + b.height;
+    const nextW = expanded ? 336 : 224;
+    const nextH = expanded ? 430 : 148;
+    const nextY = Math.max(8, bottomY - nextH);
+    itemDockWindow.setBounds({ x: b.x, y: nextY, width: nextW, height: nextH }, false);
+  });
   ipcMain.handle('overlay:setClickThrough', (_e, locked: boolean) => {
     store.settings = { ...store.settings, overlayClickThrough: locked };
     saveStore();
@@ -621,8 +703,11 @@ function registerIpcHandlers(): void {
     });
   });
 
-  // Live MetaTFT + Riot Data Dragon Sync (shared immediately with both Main & Overlay!)
+  // Live MetaTFT + Riot Data Dragon Sync (shared immediately with Main, Overlay & Item Dock!)
   ipcMain.handle('data:getCached', () => latestLiveDataset);
+  ipcMain.handle('data:getCompDetails', (_e, clusterCode: string, clusterId: number) =>
+    fetchCompDeepDetails(clusterCode, clusterId)
+  );
   ipcMain.handle('data:syncLive', async (_e, lang: Language, rankTier?: 'diamond_plus' | 'all') => {
     const res = await syncCommunityDragon(
       lang,
@@ -728,15 +813,19 @@ if (!gotSingleInstanceLock) {
     registerIpcHandlers();
     mainWindow = createMainWindow();
     overlayWindow = createOverlayWindow();
+    itemDockWindow = createItemDockWindow();
     createTray();
     applySettingsSideEffects(store.settings);
     appUpdater.init(store.settings);
     lcuMonitor.start();
 
-    // Reinforce Overlay always-on-top over Borderless TFT window every 2.5s when visible
+    // Reinforce Overlay & Item Dock always-on-top over Borderless TFT window every 2.5s when visible
     topmostTimer = setInterval(() => {
       if (overlayWindow && !overlayWindow.isDestroyed() && overlayWindow.isVisible()) {
         overlayWindow.setAlwaysOnTop(true, 'screen-saver');
+      }
+      if (itemDockWindow && !itemDockWindow.isDestroyed() && itemDockWindow.isVisible()) {
+        itemDockWindow.setAlwaysOnTop(true, 'screen-saver');
       }
     }, 2500);
 
